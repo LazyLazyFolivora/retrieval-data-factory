@@ -6,9 +6,23 @@ import pytest
 from factory.contracts import Action, Condition, RunRequest
 from factory.settings import Settings, SourceSettings
 from factory.sources.base import SourceError, Transport
-from factory.sources.external import pubtator
+from factory.sources.external import pubmed, pubtator
 from factory.sources.graph import GraphSource, ctd_lookup
 from factory.sources.registry import Registry, resolve_refs
+
+
+async def test_pubmed_ids_belong_to_article_not_its_reference_list():
+    class XMLTransport:
+        async def request(self, *args, **kwargs):
+            return (
+                """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>123</PMID><Article><ArticleTitle>Actual article</ArticleTitle><Abstract><AbstractText>Actual abstract.</AbstractText></Abstract></Article></MedlineCitation><PubmedData><ArticleIdList><ArticleId IdType="doi">10.1234/actual</ArticleId><ArticleId IdType="pmc">PMC123</ArticleId></ArticleIdList><ReferenceList><Reference><ArticleIdList><ArticleId IdType="doi">10.5678/reference</ArticleId><ArticleId IdType="pmc">PMC999</ArticleId></ArticleIdList></Reference></ReferenceList></PubmedData></PubmedArticle></PubmedArticleSet>""",
+                None,
+            )
+
+    result = await pubmed("read", {"id": "123"}, SourceSettings(base_url="https://fixture.test"), XMLTransport())
+    record = result["records"][0]
+    assert record["doi"] == "10.1234/actual" and record["pmcid"] == "PMC123"
+    assert record["abstract"] == "Actual abstract."
 
 
 def test_graph_pair_beyond_first_hundred_edges(tmp_path):

@@ -124,6 +124,18 @@ def test_public_date_range_is_not_a_hidden_uid():
     assert private_locator_issues(draft)
 
 
+def test_one_flat_alternative_is_normalized_without_dropping_actions():
+    actions = [
+        Action(step_id="r1", capability_id="external.documents.search", semantic_args={"query": "A"}),
+        Action(step_id="r2", capability_id="external.documents.search", semantic_args={"query": "B"}),
+    ]
+    value = draft_for(actions).model_dump()
+    value["alternative_plans"] = [a.model_dump() for a in actions]
+    parsed = QuestionDraft.model_validate(value)
+    assert len(parsed.alternative_plans) == 1
+    assert parsed.alternative_plans[0] == actions
+
+
 def test_export_shared_history_no_answer_leak_and_alternative_material(store):
     run = store.create_run(RunRequest(research_scope="Export integration fixture"), status="checked")
     actions = [
@@ -148,6 +160,8 @@ def test_export_shared_history_no_answer_leak_and_alternative_material(store):
         "alternatives": [{"steps": [{"raw_refs": [raw]}]}],
     }
     store.save_sample(run["id"], sample)
+    filtered = export_dataset(store, ExportRequest(languages=["en"], integrative_only=True))
+    assert filtered["independent_samples"] == 0 and filtered["excluded"]["not_integrative"] == 1
     empty = export_dataset(store, ExportRequest())
     assert empty["independent_samples"] == 0 and empty["excluded"]["translation_pending"] == 1
     store.set_translation(

@@ -13,6 +13,19 @@ export interface RunRequest {
   budget: Budget
   translate: boolean
   allow_delegation: boolean
+  research_mode: 'integrative' | 'open'
+}
+export interface ResearchAspect { aspect_id:string; label:string; inquiry:string }
+export interface ResearchAgenda { focus:string; integration_goal:string; aspects:ResearchAspect[] }
+export interface Integration {
+  eligible:boolean
+  independent_aspects:number
+  material_count:number
+  integration_goal:string
+  aspects:(ResearchAspect & {material_ids:string[]})[]
+  joint_requirements:{requirement_id:string;aspect_ids:string[];support_sets:string[][]}[]
+  verified_citations:{requirement_id:string;step_id:string;quote:string;material_ids:string[]}[]
+  issues:string[]
 }
 export interface Run {
   id: string
@@ -25,6 +38,8 @@ export interface Run {
   counts?: Record<string, number>
   translation_pending?: number
   error?: string
+  research_agenda?:ResearchAgenda
+  aspect_findings?: (ResearchAspect & {status:string;finding:string;evidence_step_ids:string[]})[]
   created: string
   updated: string
 }
@@ -76,6 +91,7 @@ export interface Context {
   messages?: { role: string; content: unknown }[]
 }
 export interface Validation {
+  integration?:Integration
   planning_eligible: boolean
   sufficiency: boolean
   parameter_visibility: boolean
@@ -89,6 +105,7 @@ export interface Validation {
   limitations: string[]
 }
 export interface SampleSummary {
+  integrative?:boolean
   id: string
   run_id: string
   group_id: string

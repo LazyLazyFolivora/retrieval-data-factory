@@ -8,6 +8,7 @@ from typing import Any
 
 from .contracts import ExportRequest, uid, utcnow
 from .store import Store, digest
+from .synthesis import is_integrative
 
 
 def learning_views(sample: dict[str, Any]) -> dict[str, Any]:
@@ -83,6 +84,9 @@ def export_dataset(store: Store, request: ExportRequest) -> dict[str, Any]:
     samples_written = 0
     for row in reversed(rows):
         sample = store.sample(row["id"])
+        if request.integrative_only and not is_integrative(sample):
+            excluded["not_integrative"] += 1
+            continue
         translation = sample.pop("translation", None)
         if "zh" in request.languages and "en" in request.languages and not translation:
             excluded["translation_pending"] += 1

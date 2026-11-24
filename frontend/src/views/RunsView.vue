@@ -13,7 +13,7 @@ const filtered = computed(() => runs.value.filter(r => r.research_scope.toLowerC
 const active = computed(() => runs.value.filter(r => ['running','pausing','queued'].includes(r.status)).length)
 const core = computed(() => samples.value.filter(s => s.collection === 'core').length)
 const tokens = computed(() => runs.value.reduce((n, r) => n + (r.stats.total_tokens ?? 0), 0))
-const count = (id: string) => samples.value.filter(s => s.run_id === id && s.collection === 'core').length
+const count = (run: Run) => samples.value.filter(s => s.run_id === run.id && s.collection === 'core' && (run.request.research_mode!=='integrative'||s.integrative)).length
 </script>
 <template>
   <div class="page">
@@ -23,7 +23,7 @@ const count = (id: string) => samples.value.filter(s => s.run_id === id && s.col
     <div v-if="error" class="error-panel" role="alert">无法加载工作空间：{{ error }} <button @click="load">重试</button></div>
     <div v-if="loading" class="empty-state panel">正在加载研究任务…</div>
     <div v-else-if="!runs.length" class="empty-state panel"><Workflow :size="36" :stroke-width="1" /><h2>从一个研究方向开始</h2><p>不需要准备具体题目。Agent 会自主探索资料，<br />构造需要组合证据的研究问题。</p><RouterLink to="/runs/new" class="button primary">创建第一项研究 <ArrowRight :size="16" /></RouterLink></div>
-    <div v-else class="panel table-wrap"><table><thead><tr><th>研究范围</th><th>状态</th><th>核心产出</th><th>最近更新</th><th><span class="sr-only">打开</span></th></tr></thead><tbody><tr v-for="run in filtered" :key="run.id"><td class="wide-cell"><RouterLink :to="'/runs/'+run.id" class="row-link">{{ run.research_scope }}</RouterLink><small>{{ run.request.time_range || '按研究范围探索' }}</small></td><td><StatusBadge :status="run.status" /></td><td class="numeric">{{ count(run.id) }} <span class="muted">/ {{ run.request.target_count }}</span></td><td class="muted nowrap">{{ date(run.updated) }}</td><td><RouterLink :to="'/runs/'+run.id" class="icon-button" aria-label="打开研究详情"><ArrowRight :size="17" /></RouterLink></td></tr></tbody></table><div v-if="!filtered.length" class="empty-state small">没有匹配的研究。</div></div>
+    <div v-else class="panel table-wrap"><table><thead><tr><th>研究范围</th><th>状态</th><th>目标产出</th><th>最近更新</th><th><span class="sr-only">打开</span></th></tr></thead><tbody><tr v-for="run in filtered" :key="run.id"><td class="wide-cell"><RouterLink :to="'/runs/'+run.id" class="row-link">{{ run.research_scope }}</RouterLink><small>{{ run.request.time_range || '按研究范围探索' }}</small></td><td><StatusBadge :status="run.status" /></td><td class="numeric">{{ count(run) }} <span class="muted">/ {{ run.request.target_count }}</span></td><td class="muted nowrap">{{ date(run.updated) }}</td><td><RouterLink :to="'/runs/'+run.id" class="icon-button" aria-label="打开研究详情"><ArrowRight :size="17" /></RouterLink></td></tr></tbody></table><div v-if="!filtered.length" class="empty-state small">没有匹配的研究。</div></div>
     <div v-if="samples.length" class="section-heading lower"><h2>最近入库</h2><RouterLink to="/samples" class="text-link">查看全部 <ArrowRight :size="14" /></RouterLink></div>
     <div v-if="samples.length" class="panel sample-preview"><RouterLink v-for="sample in samples.slice(0,3)" :key="sample.id" :to="'/samples/'+sample.id"><div><span class="eyebrow">{{ collectionNames[sample.collection] }}</span><p>{{ sample.question }}</p></div><ArrowRight :size="17" /></RouterLink></div>
   </div>

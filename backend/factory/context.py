@@ -10,16 +10,16 @@ from .store import Store, canonical
 
 
 class MemoryFact(Contract):
-    statement: str
-    observation_ids: list[str] = Field(default_factory=list)
+    statement: str = Field(max_length=500)
+    observation_ids: list[str] = Field(default_factory=list, max_length=8)
 
 
 class ResearchMemory(Contract):
-    goals_and_constraints: list[str]
-    known_facts: list[MemoryFact]
-    unresolved: list[str]
-    failed_queries: list[str]
-    hypotheses: list[str] = Field(default_factory=list)
+    goals_and_constraints: list[str] = Field(max_length=8)
+    known_facts: list[MemoryFact] = Field(max_length=12)
+    unresolved: list[str] = Field(max_length=8)
+    failed_queries: list[str] = Field(max_length=8)
+    hypotheses: list[str] = Field(default_factory=list, max_length=5)
 
 
 class ContextManager:
@@ -80,7 +80,7 @@ class ContextManager:
         summary_input = [
             {
                 "role": "system",
-                "content": "Maintain a compact research memory. Preserve goals, limits, negative conditions, conflicts, unresolved needs and failed queries. Each fact MUST cite previously visible step IDs. Hypotheses are not facts. Do not read hidden raw materials or invent facts. Do not reproduce private chain-of-thought.",
+                "content": "Maintain a compact research memory for the CURRENT investigation. At most 12 short facts, 8 goals, 8 unresolved items, 8 failed queries and 5 hypotheses. Each item is one concise sentence. Prioritize current aspects and latest candidate feedback, not an exhaustive recap. Materials remain available by step ID: do not copy abstracts or all prior candidates. Preserve limits, negative conditions and conflicts. Each fact MUST cite previously visible step IDs. Hypotheses are not facts. Do not read hidden raw materials, invent facts or reproduce private chain-of-thought. Keep the entire JSON under 2500 output tokens.",
             },
             {
                 "role": "user",
@@ -93,7 +93,7 @@ class ContextManager:
             },
         ]
         memory = await self.gateway.ask(
-            run_id, session_id, "context_summary", str(old[-1]["id"]), ResearchMemory, summary_input, output_tokens=1800
+            run_id, session_id, "context_summary", str(old[-1]["id"]), ResearchMemory, summary_input, output_tokens=3500
         )
         known_steps = {s["local_id"] for s in self.store.steps(run_id, session_id)}
         if any(not fact.observation_ids or not set(fact.observation_ids) <= known_steps for fact in memory.known_facts):

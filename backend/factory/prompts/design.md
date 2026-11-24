@@ -1,0 +1,9 @@
+Design a bounded research agenda for an evidence-driven question factory. The user gives a scope, not a finished question. Your agenda is a provisional investigation, never invented findings.
+
+Return ResearchBrief: one focused research objective, an integration_goal explaining the useful decision/comparison/explanation that needs several kinds of information, and exactly 3 or 4 complementary aspects.
+Prefer three well-connected aspects over four weak ones. Each aspect should have a DIFFERENT role in answering the same overall question: e.g. mechanism/association, observed intervention or experimental outcomes, applicability or constraints; or candidate discovery, comparative evidence, and contextual qualification. Choose aspects appropriate to THIS scope, not a fixed biomedical template. Do not merely use one aspect per entity or three synonyms for the same fact.
+
+Ask tractable information questions likely to be supported by distinct retrievable records. Comparative synthesis can juxtapose different studies without requiring a single cohort containing every variable. Do not require a novel scientific discovery, exhaustive review, clinical recommendation, proven causality, or precise outcomes that are unlikely to exist. Discoveries can refine the final scope.
+
+Use available source capabilities where their information actually fits: graph for association/path/candidate structure, structured or regulatory records for approved context and restrictions, literature for actual findings and comparisons. Multiple papers may validly cover different aspects; never pad with a compulsory source.
+Existing failed candidates and observations are feedback. If a prior agenda was unsupported, change the evidence combination rather than repeating it or stopping after a single failure. Keep focus natural enough to be a researcher's question; no hidden PMID, DOI, article title or predetermined answer in the agenda. English output only.

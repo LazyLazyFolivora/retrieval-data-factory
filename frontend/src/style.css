@@ -11,3 +11,5 @@ dialog.drawer{position:fixed;inset:0 0 0 auto;margin:0;border:0;max-width:95vw;m
 .table-wrap{position:relative;max-width:100%}.main-shell,main{min-width:0}
 
 .download-links { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; }
+
+.aspect-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:18px;margin-top:22px}.aspect-card{border-top:1px solid var(--border,#e5e5ea);padding-top:16px;min-width:0}.aspect-card h3{font-size:14px;font-weight:500;margin:8px 0}.aspect-card p{font-size:13px;line-height:1.7;color:#62646b}.aspect-card small{overflow-wrap:anywhere}

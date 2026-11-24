@@ -323,7 +323,10 @@ class Registry:
                     reason, configured = "Graph schema unavailable: " + str(exc), False
             if source_ids and source_id not in source_ids:
                 continue
-            version: dict[str, Any] = {"adapter": "rdf-1", "endpoint": config.base_url if config else ""}
+            version: dict[str, Any] = {
+                "adapter": "rdf-2" if source_id == "pubmed" else "rdf-1",
+                "endpoint": config.base_url if config else "",
+            }
             if config and config.path and Path(config.path).is_file():
                 stat = Path(config.path).stat()
                 version.update(size=stat.st_size, modified_ns=stat.st_mtime_ns, version_kind="file_stat")
@@ -498,7 +501,7 @@ class Registry:
                     "source_id": source_id,
                     "capability_id": action.capability_id,
                     "operation": operation,
-                    "adapter_version": "rdf-1",
+                    "adapter_version": "rdf-2" if source_id == "pubmed" else "rdf-1",
                 },
             )
             signature = digest(

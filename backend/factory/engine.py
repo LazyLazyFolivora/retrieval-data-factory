@@ -14,15 +14,26 @@ from .contracts import (
     AnswerReview,
     Decision,
     QuestionDraft,
+    ResearchBrief,
     RunRequest,
+    SynthesisQuestion,
     TrajectoryAudit,
     Translation,
     utcnow,
 )
+from .evidence_plan import compile_evidence_plan
 from .model import BudgetExceeded, Gateway, ModelFailure
 from .sources.base import SourceError
 from .sources.registry import Registry
 from .store import Store, canonical, digest
+from .synthesis import (
+    assess_integration,
+    citation_options,
+    count_integrative,
+    evidence_units,
+    material_identities,
+    resolve_citations,
+)
 from .validation import assess, plan_graph, private_locator_issues, reference_ids
 
 PROMPTS = Path(__file__).parent / "prompts"
@@ -67,6 +78,80 @@ class Engine:
         if cursor.get("registry_ref"):
             return self.store.get(cursor["registry_ref"])
         return self.registry.candidates(self.request(run_id).source_ids)
+
+    def target_progress(self, run_id: str) -> int:
+        rows = self.store.samples(run_id, "core")
+        return count_integrative(self.store, rows) if self.request(run_id).research_mode == "integrative" else len(rows)
+
+    async def prepare_agenda(self, run_id: str) -> dict[str, Any]:
+        cursor = self.cursor(run_id)
+        if not cursor.get("research_brief_ref"):
+            messages = [
+                {"role": "system", "content": prompt("design")},
+                {
+                    "role": "user",
+                    "content": canonical(
+                        {
+                            "research_scope": self.request(run_id).research_scope,
+                            "time_range": self.request(run_id).time_range,
+                            "available_sources": self.catalog(run_id),
+                            "previous_candidate_feedback": cursor.get("candidate_feedback"),
+                            "existing_questions": [row["question"] for row in self.store.samples(run_id)],
+                            "instruction": "Design the next bounded investigation. Use explicit missing evidence and actual aspect coverage in feedback to change the research direction. Do not repeat unsupported comparisons. A joint synthesis is not a separate third evidence aspect.",
+                        }
+                    ),
+                },
+            ]
+            brief = await self.gateway.ask(
+                run_id,
+                self.session(run_id),
+                "research_design",
+                str(cursor.get("candidate", 0)),
+                ResearchBrief,
+                messages,
+            )
+            self.change(
+                run_id,
+                "research",
+                research_brief_ref=self.store.put(brief.model_dump()),
+                aspect_index=0,
+                aspect_decisions=0,
+                aspect_findings=[],
+                aspect_start=len(self.store.steps(run_id, self.session(run_id))),
+            )
+            self.store.event(run_id, "research.agenda", brief.model_dump())
+        return self.store.get(self.cursor(run_id)["research_brief_ref"])
+
+    def finish_aspect(self, run_id: str, decision: Decision) -> None:
+        cursor = self.cursor(run_id)
+        brief = self.store.get(cursor["research_brief_ref"])
+        aspect = brief["aspects"][cursor["aspect_index"]]
+        history = self.store.steps(run_id, self.session(run_id))
+        observed = {s["local_id"]: s for s in history}
+        valid = [sid for sid in decision.evidence_step_ids if sid in observed and evidence_units(observed[sid])]
+        if len(valid) != len(set(decision.evidence_step_ids)):
+            self.feedback(
+                run_id, "An aspect finding must cite actual content-bearing steps, not missing IDs or search metadata."
+            )
+            return
+        finding = {
+            **aspect,
+            "evidence_step_ids": list(dict.fromkeys(valid)),
+            "finding": decision.note,
+            "status": "evidence_collected" if valid else "gap",
+        }
+        findings = [*cursor.get("aspect_findings", []), finding]
+        next_index = cursor["aspect_index"] + 1
+        self.change(
+            run_id,
+            "compose" if next_index == len(brief["aspects"]) else "research",
+            aspect_index=next_index,
+            aspect_decisions=0,
+            aspect_findings=findings,
+            aspect_start=len(history),
+        )
+        self.store.event(run_id, "research.aspect_completed", finding)
+        self.store.add_message(run_id, self.session(run_id), "user", canonical({"aspect_findings": findings}))
 
     async def route(self, state: State) -> str:
         run_id = state["run_id"]
@@ -136,6 +221,24 @@ class Engine:
         if cursor.get("candidate", 0) >= request.budget.max_candidates:
             self.write(run_id, status="completed_with_gaps", error="Candidate budget reached before target")
             return
+        agenda = None
+        if request.research_mode == "integrative":
+            agenda = await self.prepare_agenda(run_id)
+            cursor = self.cursor(run_id)
+            if cursor["aspect_index"] >= len(agenda["aspects"]):
+                self.change(run_id, "compose")
+                return
+            if cursor.get("aspect_decisions", 0) >= 6:
+                recent = self.store.steps(run_id, self.session(run_id))[cursor.get("aspect_start", 0) :]
+                self.finish_aspect(
+                    run_id,
+                    Decision(
+                        kind="complete_aspect",
+                        note="Bounded aspect exploration reached six decisions; retained actual content for synthesis.",
+                        evidence_step_ids=[s["local_id"] for s in recent if evidence_units(s)],
+                    ),
+                )
+                return
         messages = await self.context.prepare(run_id, self.session(run_id), prompt("research"), self.catalog(run_id))
         messages.append(
             {
@@ -147,8 +250,13 @@ class Engine:
                         "progress": {
                             "accepted_core": len(self.store.samples(run_id, "core")),
                             "target_core": request.target_count,
-                            "notice": "Only accepted core samples count. Auxiliary, rejected and duplicate questions do not meet the requested target.",
+                            "accepted_target": self.target_progress(run_id),
+                            "research_mode": request.research_mode,
+                            "notice": "In integrative mode ONLY eligible integrative samples meet the target. Ordinary core, auxiliary and duplicate questions do not.",
                         },
+                        "research_agenda": agenda,
+                        "current_aspect": agenda["aspects"][cursor["aspect_index"]] if agenda else None,
+                        "aspect_findings": cursor.get("aspect_findings", []),
                     }
                 ),
             }
@@ -156,8 +264,13 @@ class Engine:
         iteration = cursor.get("research_iteration", 0)
         decision = await self.gateway.ask(run_id, self.session(run_id), "research", str(iteration), Decision, messages)
         self.store.add_message(run_id, self.session(run_id), "assistant", decision.model_dump_json())
-        self.change(run_id, "research", research_iteration=iteration + 1)
+        self.change(
+            run_id, "research", research_iteration=iteration + 1, aspect_decisions=cursor.get("aspect_decisions", 0) + 1
+        )
         self.store.event(run_id, "agent.decision", decision.model_dump(), self.session(run_id))
+        if agenda and decision.kind in {"compose", "stop", "complete_aspect"}:
+            self.finish_aspect(run_id, decision)
+            return
         if decision.kind == "plan":
             earlier = {s["local_id"] for s in self.store.steps(run_id, self.session(run_id))}
             newly = {a.step_id for a in decision.actions}
@@ -240,16 +353,88 @@ class Engine:
 
     async def compose(self, run_id: str) -> None:
         cursor = self.cursor(run_id)
-        messages = await self.context.prepare(run_id, self.session(run_id), prompt("compose"), self.catalog(run_id))
+        if cursor.get("research_brief_ref"):
+            findings = cursor.get("aspect_findings", [])
+            cited = {sid for finding in findings for sid in finding["evidence_step_ids"][-3:]}
+            steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.session(run_id))}.values())
+            messages = [
+                {"role": "system", "content": prompt("synthesize")},
+                {
+                    "role": "user",
+                    "content": canonical(
+                        {
+                            "research_scope": self.request(run_id).research_scope,
+                            "available_sources": self.catalog(run_id),
+                            "research_agenda": self.store.get(cursor["research_brief_ref"]),
+                            "aspect_findings": findings,
+                            "actual_aspect_evidence": [
+                                {
+                                    "step_id": step["local_id"],
+                                    "source_id": step["source_id"],
+                                    "observation": step["observation"],
+                                }
+                                for step in steps
+                                if step["local_id"] in cited
+                            ],
+                            "instruction": "Use ONLY the actual_aspect_evidence as findings. Agenda and summaries are provisional, not evidence. Select a coherent intersection of actual facts; adjust the final aspects accordingly. An absent comparison arm, subgroup, clinical outcome, or mechanism must not become an obligation in the question. The system will compile the recorded lookup paths of your selected evidence steps.",
+                        }
+                    ),
+                },
+            ]
+        else:
+            messages = await self.context.prepare(run_id, self.session(run_id), prompt("compose"), self.catalog(run_id))
         messages.append(
             {
                 "role": "user",
-                "content": "Produce one new evidence-compositional research question. You may propose at most one shorter alternative plan using available capabilities. Requirements' evidence_steps refer to the reference_plan IDs. Existing questions:\n"
+                "content": (
+                    "Produce one integrative question. Select evidence_steps from actual_aspect_evidence; do not create a plan. Existing questions:\n"
+                    if cursor.get("research_brief_ref")
+                    else "Produce one new evidence-compositional research question. You may propose at most one shorter alternative plan using available capabilities. Requirements' evidence_steps refer to the reference_plan IDs. Existing questions:\n"
+                )
                 + canonical([r["question"] for r in self.store.samples(run_id)]),
             }
         )
         session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
-        draft = await self.gateway.ask(run_id, session, "compose", "draft", QuestionDraft, messages)
+        integrated = bool(cursor.get("research_brief_ref"))
+        schema = SynthesisQuestion if integrated else QuestionDraft
+        proposed = await self.gateway.ask(run_id, session, "compose", "draft", schema, messages)
+        if integrated:
+            selected = {sid for requirement in proposed.requirements for sid in requirement.evidence_steps}
+            identities = material_identities(steps)
+            materials = {
+                unit["id"]
+                for step in steps
+                if step["local_id"] in selected
+                for unit in evidence_units(step, identities)
+            }
+            if len(materials) < 3:
+                proposed = await self.gateway.ask(
+                    run_id,
+                    session,
+                    "compose",
+                    "evidence_selection_repair",
+                    schema,
+                    [
+                        *messages,
+                        {"role": "assistant", "content": proposed.model_dump_json()},
+                        {
+                            "role": "user",
+                            "content": f"Your selected evidence contains only {len(materials)} distinct material records. Recompose once around complementary information that really needs at least three observed materials. Change the information needs if necessary; do not merely add unused steps or relabel one paper as several aspects. Use only the actual evidence packet. If the packet genuinely cannot sustain this, preserve an honest simpler question rather than inventing facts.",
+                        },
+                    ],
+                )
+        try:
+            draft = compile_evidence_plan(proposed, steps) if integrated else proposed
+        except ValueError as exc:
+            self.store.artifact(run_id, "draft.invalid_evidence", {"draft": proposed.model_dump(), "error": str(exc)})
+            self.feedback(run_id, "Evidence selection could not be compiled: " + str(exc))
+            self.change(
+                run_id,
+                "next",
+                rejected_reason=str(exc),
+                candidate_feedback={"question": proposed.question, "rejected": True, "reason": str(exc)},
+            )
+            return
 
         def plan_errors(value: QuestionDraft) -> list[str]:
             try:
@@ -263,7 +448,7 @@ class Engine:
                 return [str(exc)]
 
         errors = plan_errors(draft)
-        if errors:
+        if errors and not integrated:
             draft = await self.gateway.ask(
                 run_id,
                 session,
@@ -293,7 +478,12 @@ class Engine:
         except ValueError as exc:
             self.store.artifact(run_id, "draft.invalid_plan", {"draft": draft.model_dump(), "error": str(exc)})
             self.feedback(run_id, "Question candidate had an invalid plan: " + str(exc))
-            self.change(run_id, "next", rejected_reason=str(exc))
+            self.change(
+                run_id,
+                "next",
+                rejected_reason=str(exc),
+                candidate_feedback={"question": draft.question, "rejected": True, "reason": str(exc)},
+            )
             return
         self.change(
             run_id,
@@ -363,6 +553,7 @@ class Engine:
     async def audit(self, run_id: str) -> None:
         draft, cursor = self.active_draft(run_id), self.cursor(run_id)
         steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.replay_session(run_id))}.values())
+        quotes = citation_options(steps)
         messages = [
             {"role": "system", "content": prompt("audit")},
             {
@@ -372,6 +563,9 @@ class Engine:
                         "question": draft.question,
                         "public_context": draft.public_context,
                         "requirements": [r.model_dump() for r in draft.requirements],
+                        "aspects": [a.model_dump() for a in draft.aspects],
+                        "integration_goal": draft.integration_goal,
+                        "citation_options": quotes,
                         "actual_steps": [
                             {
                                 "step_id": s["local_id"],
@@ -397,7 +591,9 @@ class Engine:
             messages,
             output_tokens=5000,
         )
+        audit = resolve_citations(audit, quotes)
         validation = assess(draft, steps, audit)
+        validation["integration"] = assess_integration(draft, steps, audit, validation)
         variant_payload = {
             "variant": cursor.get("variant", 0),
             "plan": [a.model_dump() for a in draft.reference_plan],
@@ -442,7 +638,9 @@ class Engine:
             return
         variants = [self.store.get(key) for key in cursor["variant_refs"]]
         eligible = [v for v in variants if v["validation"]["planning_eligible"]]
-        selected = min(eligible, key=lambda v: len(v["validation"]["retained_step_ids"])) if eligible else variants[0]
+        integrated = [v for v in eligible if v["validation"].get("integration", {}).get("eligible")]
+        choices = integrated or eligible
+        selected = min(choices, key=lambda v: len(v["validation"]["retained_step_ids"])) if choices else variants[0]
         validation = selected["validation"]
         retained = set(validation["retained_step_ids"])
         steps = [s for s in selected["steps"] if s["id"] in validation["retained_execution_ids"]]
@@ -478,6 +676,11 @@ class Engine:
             self.store.event(run_id, "answer_review.not_completed", {"reason": str(exc)}, "review")
         if review.revised_answer:
             draft = draft.model_copy(update={"reference_answer": review.revised_answer})
+        if not review.question_supported:
+            validation["planning_eligible"] = False
+            validation["sufficiency"] = False
+            validation["integration"]["eligible"] = False
+            validation["integration"]["issues"].append("Lightweight review found a question/evidence scope mismatch")
         if validation["planning_eligible"]:
             collection, status = "core", "accepted"
         elif validation["sufficiency"] and validation["parameter_visibility"] and validation["execution"]["passed"]:
@@ -512,7 +715,20 @@ class Engine:
                     }
                 ),
             )
-            self.change(run_id, "next", rejected_reason="Parameter visibility or reference execution failed")
+            self.change(
+                run_id,
+                "next",
+                rejected_reason="Parameter visibility or reference execution failed",
+                candidate_feedback={
+                    "question": draft.question,
+                    "rejected": True,
+                    "parameter_issues": validation["audit"]["parameter_issues"],
+                    "execution_issues": validation["execution"]["issues"],
+                    "locator_issues": validation.get("locator_issues", []),
+                    "missing_information": [row for row in validation["audit"]["grounding"] if not row["supported"]],
+                    "task_clear": validation["audit"]["task_clear"],
+                },
+            )
             return
         # Exact public task deduplication, independent of source result ordering.
         normalized_question = " ".join(draft.question.casefold().split())
@@ -553,6 +769,7 @@ class Engine:
                     "evidence_steps": sorted(min(sets, key=len)) if sets else [],
                     "support_sets": [sorted(ids) for ids in sets],
                     "grounding": row,
+                    "aspect_ids": requirement.aspect_ids,
                 }
             )
         sample = {
@@ -565,6 +782,8 @@ class Engine:
             "public_context": draft.public_context,
             "reference_answer": draft.reference_answer,
             "task_type": draft.task_type,
+            "aspects": [a.model_dump() for a in draft.aspects],
+            "integration_goal": draft.integration_goal,
             "collection": collection,
             "status": status,
             "outcome": "answered" if collection != "auxiliary" else "insufficient_evidence",
@@ -576,14 +795,16 @@ class Engine:
             "requirements": requirements,
             "validation": validation,
             "answer_quality": review.quality,
-            "answer_supervision_eligible": review.quality == "evidence_consistent" and not review.revised_answer,
+            "answer_supervision_eligible": review.question_supported
+            and review.quality == "evidence_consistent"
+            and not review.revised_answer,
             "answer_review": review.model_dump(),
             "alternatives": [
                 {"variant": v["variant"], "plan": v["plan"], "validation": v["validation"], "steps": v["steps"]}
                 for v in variants
                 if v is not selected
             ],
-            "selection_criterion": "fewest retained semantic actions among actually executed eligible candidates; not minimum time or money",
+            "selection_criterion": "prefer eligible integrative variants, then fewest retained semantic actions among eligible variants; not minimum time or money",
             "catalog_views": {"all": self.catalog(run_id)},
             "decision_contexts": [],
             "environment": {
@@ -598,7 +819,8 @@ class Engine:
                 "decision_origin": "verified_reference",
                 "input_view_kind": "public_replay_state",
                 "prompt_versions": {
-                    name: digest(prompt(name)) for name in ("research", "compose", "audit", "review", "translation")
+                    name: digest(prompt(name))
+                    for name in ("design", "research", "compose", "synthesize", "audit", "review", "translation")
                 },
             },
             "created": utcnow(),
@@ -609,20 +831,26 @@ class Engine:
             "sample.saved" if sample_id else "sample.duplicate",
             {"sample_id": sample_id, "question": draft.question, "collection": collection},
         )
-        self.feedback(
-            run_id,
-            "Candidate result: "
-            + canonical(
-                {
-                    "question": draft.question,
-                    "collection": collection,
-                    "duplicate": sample_id is None,
-                    "next_instruction": "Seek a different information combination, not a paraphrase.",
-                }
-            ),
-        )
+        feedback = {
+            "question": draft.question,
+            "collection": collection,
+            "integrative": validation["integration"]["eligible"],
+            "integration_feedback": validation["integration"]["issues"],
+            "actual_aspect_coverage": validation["integration"]["aspects"],
+            "joint_requirements": validation["integration"]["joint_requirements"],
+            "missing_information": [row for row in validation["audit"]["grounding"] if not row["supported"]],
+            "question_supported": review.question_supported,
+            "question_evidence_issues": review.issues if not review.question_supported else [],
+            "duplicate": sample_id is None,
+            "next_instruction": "Address the specific unsupported information or change the question. Each individual aspect needs evidence; a synthesis of two aspects is not a third aspect. Seek a different information combination, not a paraphrase.",
+        }
+        self.feedback(run_id, "Candidate result: " + canonical(feedback))
         self.change(
-            run_id, "translate" if sample_id and self.request(run_id).translate else "next", sample_id=sample_id
+            run_id,
+            "translate" if sample_id and self.request(run_id).translate else "next",
+            sample_id=sample_id,
+            candidate_feedback=feedback,
+            rejected_reason=None,
         )
 
     async def translate(self, run_id: str) -> None:
@@ -675,12 +903,20 @@ class Engine:
             self.change(run_id, "next")
 
     async def next_candidate(self, run_id: str) -> None:
-        core = [r for r in self.store.samples(run_id) if r["collection"] == "core"]
-        if len(core) >= self.request(run_id).target_count:
+        counted = self.target_progress(run_id)
+        if counted >= self.request(run_id).target_count:
             self.write(run_id, status="completed")
-            self.store.event(run_id, "run.completed", {"core_samples": len(core), "usage": self.store.usage(run_id)})
+            self.store.event(run_id, "run.completed", {"target_samples": counted, "usage": self.store.usage(run_id)})
             return
-        self.change(run_id, "research", candidate=self.cursor(run_id).get("candidate", 0) + 1)
+        self.change(
+            run_id,
+            "research",
+            candidate=self.cursor(run_id).get("candidate", 0) + 1,
+            research_brief_ref=None,
+            aspect_findings=[],
+            aspect_index=0,
+            aspect_decisions=0,
+        )
 
     async def delegate(self, run_id: str, subtask: str) -> None:
         cursor = self.cursor(run_id)

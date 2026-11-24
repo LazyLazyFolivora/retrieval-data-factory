@@ -31,7 +31,9 @@ test('renders workspace and submits a scope through the API',async({page})=>{
   await page.getByLabel('研究范围',{exact:true}).fill('A multi-entity research scope')
   const request=page.waitForRequest(r=>r.url().endsWith('/api/runs')&&r.method()==='POST')
   await page.getByRole('button',{name:'开始研究',exact:true}).click()
-  expect((await request).postDataJSON().research_scope).toBe('A multi-entity research scope')
+  const submitted=(await request).postDataJSON()
+  expect(submitted.research_scope).toBe('A multi-entity research scope')
+  expect(submitted.research_mode).toBe('integrative')
   await expect(page).toHaveURL(/\/runs\/fixture$/)
   expect(errors).toEqual([])
 })
@@ -73,4 +75,18 @@ test('exports link to the correct English and Chinese JSONL resources',async({pa
     expect(resource.disposition).toContain(filename)
     expect(JSON.parse(resource.body).sample_id).toBe('fixture')
   }
+})
+
+test('integrative progress excludes ordinary core samples',async({page})=>{
+  await page.route('**/api/runs/fixture',route=>route.fulfill({json:{...run,request:{...run.request,research_mode:'integrative',target_count:2},counts:{core:3,integrative:1}}}))
+  await page.goto('/runs/fixture')
+  await expect(page.locator('.progress-top')).toContainText('已完成综合问题 1 / 2')
+})
+
+test('integrative export filter is sent to the backend',async({page})=>{
+  await page.goto('/datasets')
+  await page.getByLabel('只导出通过多方面取证检查的综合题',{exact:true}).check()
+  const pending=page.waitForRequest(r=>r.url().endsWith('/api/datasets/export')&&r.method()==='POST')
+  await page.getByRole('button',{name:'生成导出包',exact:false}).click()
+  expect((await pending).postDataJSON().integrative_only).toBe(true)
 })

@@ -120,13 +120,15 @@ async def pubmed(operation: str, args: dict, config: SourceSettings, transport: 
     root = xml_root(xml)
     records = []
     for item in root.findall(".//PubmedArticle"):
-        ids = {n.attrib.get("IdType"): n.text for n in item.findall(".//ArticleId")}
+        ids = {n.attrib.get("IdType"): n.text for n in item.findall("./PubmedData/ArticleIdList/ArticleId")}
         records.append(
             {
-                "id": item.findtext(".//PMID"),
-                "record_id": "pmid:" + str(item.findtext(".//PMID")),
-                "title": text_of(item.find(".//ArticleTitle")),
-                "abstract": "\n".join(text_of(n) for n in item.findall(".//AbstractText")),
+                "id": item.findtext("./MedlineCitation/PMID"),
+                "record_id": "pmid:" + str(item.findtext("./MedlineCitation/PMID")),
+                "title": text_of(item.find("./MedlineCitation/Article/ArticleTitle")),
+                "abstract": "\n".join(
+                    text_of(n) for n in item.findall("./MedlineCitation/Article/Abstract/AbstractText")
+                ),
                 "doi": ids.get("doi"),
                 "pmcid": ids.get("pmc"),
                 "pub_date": text_of(item.find(".//PubDate")),

@@ -35,6 +35,7 @@ class RunRequest(Contract):
     budget: Budget = Field(default_factory=Budget)
     translate: bool = True
     allow_delegation: bool = False
+    research_mode: Literal["integrative", "open"] = "integrative"
 
 
 class Condition(Contract):
@@ -77,10 +78,11 @@ class Action(Contract):
 
 
 class Decision(Contract):
-    kind: Literal["plan", "compose", "stop", "delegate"]
+    kind: Literal["plan", "compose", "stop", "delegate", "complete_aspect"]
     note: str = Field(default="", max_length=2500)
     actions: list[Action] = Field(default_factory=list, max_length=8)
     subtask: str = Field(default="", max_length=3000)
+    evidence_step_ids: list[str] = Field(default_factory=list)
 
     @field_validator("actions")
     @classmethod
@@ -90,22 +92,42 @@ class Decision(Contract):
         return actions
 
 
+class ResearchAspect(Contract):
+    aspect_id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,40}$")
+    label: str = Field(min_length=3, max_length=180)
+    inquiry: str = Field(min_length=10, max_length=1000)
+
+
+class ResearchBrief(Contract):
+    focus: str = Field(min_length=10, max_length=1500)
+    integration_goal: str = Field(min_length=10, max_length=1500)
+    aspects: list[ResearchAspect] = Field(min_length=3, max_length=4)
+
+    @field_validator("aspects")
+    @classmethod
+    def distinct_aspects(cls, values: list[ResearchAspect]) -> list[ResearchAspect]:
+        if len({a.aspect_id for a in values}) != len(values):
+            raise ValueError("Research aspects need unique IDs")
+        return values
+
+
 class Requirement(Contract):
     requirement_id: str
     description: str
     evidence_steps: list[str] = Field(min_length=1)
     quotes: list[str] = Field(default_factory=list)
+    aspect_ids: list[str] = Field(default_factory=list)
 
 
-class QuestionDraft(Contract):
+class EvidenceQuestion(Contract):
     question: str = Field(min_length=15, max_length=12000)
     reference_answer: str = Field(min_length=3, max_length=20000)
     public_context: dict[str, Any] = Field(default_factory=dict)
     task_type: Literal["chain", "filter", "comparison", "branch_merge", "evidence_synthesis", "temporal"]
     requirements: list[Requirement] = Field(min_length=1, max_length=12)
-    reference_plan: list[Action] = Field(min_length=1, max_length=20)
-    alternative_plans: list[list[Action]] = Field(default_factory=list, max_length=1)
     construction_note: str = Field(default="", max_length=2000)
+    aspects: list[ResearchAspect] = Field(default_factory=list, max_length=4)
+    integration_goal: str = Field(default="", max_length=1500)
 
     @field_validator("requirements")
     @classmethod
@@ -115,11 +137,38 @@ class QuestionDraft(Contract):
         return requirements
 
 
+class SynthesisQuestion(EvidenceQuestion):
+    aspects: list[ResearchAspect] = Field(min_length=3, max_length=4)
+    integration_goal: str = Field(min_length=10, max_length=1500)
+
+
+class QuestionDraft(EvidenceQuestion):
+    reference_plan: list[Action] = Field(min_length=1, max_length=20)
+    alternative_plans: list[list[Action]] = Field(default_factory=list, max_length=1)
+
+    @field_validator("alternative_plans", mode="before")
+    @classmethod
+    def one_alternative_shape(cls, value):
+        # Some model responses omit the outer array for one alternative.
+        # Preserve all actions; the raw response remains in the model ledger.
+        if isinstance(value, list) and value and all(isinstance(a, dict) and "step_id" in a for a in value):
+            return [value]
+        return value
+
+
+class EvidenceCitation(Contract):
+    step_id: str
+    record_id: str = ""
+    quote: str = Field(default="", max_length=800)
+    quote_id: str = ""
+
+
 class Grounding(Contract):
     requirement_id: str
     supported: bool
     support_sets: list[list[str]] = Field(default_factory=list)
     explanation: str = ""
+    citations: list[EvidenceCitation] = Field(default_factory=list)
 
 
 class TrajectoryAudit(Contract):
@@ -130,10 +179,13 @@ class TrajectoryAudit(Contract):
     grounding: list[Grounding]
     parameter_issues: list[str] = Field(default_factory=list)
     note: str = ""
+    integration_coherent: bool = False
+    integration_explanation: str = ""
 
 
 class AnswerReview(Contract):
     quality: Literal["evidence_consistent", "needs_review"]
+    question_supported: bool = True
     issues: list[str] = Field(default_factory=list)
     revised_answer: str | None = None
 
@@ -149,3 +201,4 @@ class ExportRequest(Contract):
     collections: list[Literal["core", "auxiliary", "incidental"]] = Field(default_factory=lambda: ["core"])
     languages: list[Literal["en", "zh"]] = Field(default_factory=lambda: ["en", "zh"])
     include_evidence: bool = True
+    integrative_only: bool = False

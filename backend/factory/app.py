@@ -15,6 +15,7 @@ from .contracts import Action, Budget, ExportRequest, RunRequest, uid
 from .exporter import export_dataset
 from .settings import Settings, load_settings, save_settings
 from .store import Store, canonical
+from .synthesis import count_integrative, is_integrative
 from .worker import Worker
 
 
@@ -196,6 +197,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run["counts"] = {
             key: sum(s["collection"] == key for s in samples) for key in ("core", "auxiliary", "incidental")
         }
+        run["counts"]["integrative"] = count_integrative(store(), samples)
+        brief_ref = run["cursor"].get("research_brief_ref")
+        run["research_agenda"] = store().get(brief_ref) if brief_ref else None
+        run["aspect_findings"] = run["cursor"].get("aspect_findings", [])
         run["translation_pending"] = sum(not s["translation_ref"] for s in samples)
         return run
 
@@ -273,6 +278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [
             {k: v for k, v in row.items() if k not in {"payload_ref", "translation_ref"}}
             | {"translated": bool(row["translation_ref"])}
+            | {"integrative": is_integrative(store().get(row["payload_ref"]))}
             for row in values
         ]
 
