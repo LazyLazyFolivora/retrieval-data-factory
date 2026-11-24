@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import Field
+
+from .contracts import Contract, RunRequest
+from .model import Gateway, ModelFailure
+from .store import Store, canonical
+
+
+class MemoryFact(Contract):
+    statement: str
+    observation_ids: list[str] = Field(default_factory=list)
+
+
+class ResearchMemory(Contract):
+    goals_and_constraints: list[str]
+    known_facts: list[MemoryFact]
+    unresolved: list[str]
+    failed_queries: list[str]
+    hypotheses: list[str] = Field(default_factory=list)
+
+
+class ContextManager:
+    """Rolling summary + recent turns, with immutable source messages and views.
+
+    Inspired by LangMem running summaries and Deep Agents material offloading.
+    LangMem 0.0.30 imports typing.NotRequired on Python 3.10, so the project uses
+    its own narrow adapter rather than patching Python's typing module.
+    """
+
+    def __init__(self, store: Store, gateway: Gateway, owner: str | None = None):
+        self.store, self.gateway = store, gateway
+        self.owner = owner
+
+    async def prepare(self, run_id: str, session_id: str, system: str, catalog: list[dict]) -> list[dict[str, Any]]:
+        run = self.store.run(run_id)
+        request = RunRequest.model_validate(run["request"])
+        cursor = run["cursor"]
+        memory_meta = cursor.get("memories", {}).get(session_id, {})
+        history = self.store.messages(session_id, after=memory_meta.get("until", 0))
+        pinned = [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": canonical(
+                    {
+                        "research_scope": request.research_scope,
+                        "time_range": request.time_range,
+                        "target_count": request.target_count,
+                        "available_sources": catalog,
+                        "budget_remaining": {"limits": request.budget.model_dump(), "usage": self.store.usage(run_id)},
+                        "context_tools": {
+                            "context.read": "semantic_args:{step_id,offset,limit}; read an authorized earlier observation",
+                            "context.search": "semantic_args:{query,limit}; search your own visible research observations",
+                        },
+                    }
+                ),
+            },
+        ]
+        if memory_meta.get("ref"):
+            pinned.append(
+                {
+                    "role": "user",
+                    "content": "Earlier research memory (derived, not new evidence):\n"
+                    + canonical(self.store.get(memory_meta["ref"])),
+                }
+            )
+        messages = [*pinned, *[{"role": row["role"], "content": row["content"]} for row in history]]
+        count, _ = await self.gateway.count(messages)
+        target = self.gateway.config.work_tokens
+        if count <= int(target * 0.8):
+            return messages
+        if len(history) < 4:
+            raise ModelFailure("Pinned context or one observation exceeds working budget; reduce return scope")
+        old = history[:-4]
+        if not old:
+            raise ModelFailure("Context cannot be reduced without removing the current tool exchange")
+        summary_input = [
+            {
+                "role": "system",
+                "content": "Maintain a compact research memory. Preserve goals, limits, negative conditions, conflicts, unresolved needs and failed queries. Each fact MUST cite previously visible step IDs. Hypotheses are not facts. Do not read hidden raw materials or invent facts. Do not reproduce private chain-of-thought.",
+            },
+            {
+                "role": "user",
+                "content": canonical(
+                    {
+                        "previous_summary": self.store.get(memory_meta["ref"]) if memory_meta.get("ref") else None,
+                        "visible_history": [{"role": r["role"], "content": r["content"]} for r in old],
+                    }
+                ),
+            },
+        ]
+        memory = await self.gateway.ask(
+            run_id, session_id, "context_summary", str(old[-1]["id"]), ResearchMemory, summary_input, output_tokens=1800
+        )
+        known_steps = {s["local_id"] for s in self.store.steps(run_id, session_id)}
+        if any(not fact.observation_ids or not set(fact.observation_ids) <= known_steps for fact in memory.known_facts):
+            raise ModelFailure("Summary facts require citations to observations within their session")
+        key = self.store.put(memory.model_dump())
+        until = old[-1]["id"]
+        cursor.setdefault("memories", {})[session_id] = {"ref": key, "until": until}
+        if self.owner:
+            self.store.worker_update(run_id, self.owner, cursor=cursor)
+        else:
+            self.store.update_run(run_id, cursor=cursor)
+        self.store.event(
+            run_id,
+            "context.compacted",
+            {
+                "session_id": session_id,
+                "from_message": old[0]["id"],
+                "until_message": until,
+                "summary_ref": key,
+                "input_tokens": count,
+                "working_budget": target,
+            },
+            "context",
+        )
+        return await self.prepare(run_id, session_id, system, catalog)

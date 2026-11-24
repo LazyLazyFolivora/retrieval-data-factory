@@ -1,0 +1,141 @@
+export interface Budget {
+  max_model_calls: number
+  max_tool_calls: number
+  max_total_tokens: number
+  max_seconds: number
+  max_candidates: number
+}
+export interface RunRequest {
+  research_scope: string
+  target_count: number
+  source_ids: string[]
+  time_range: string
+  budget: Budget
+  translate: boolean
+  allow_delegation: boolean
+}
+export interface Run {
+  id: string
+  research_scope: string
+  status: string
+  phase: string
+  request: RunRequest
+  stats: Record<string, number>
+  usage?: Record<string, number>
+  counts?: Record<string, number>
+  translation_pending?: number
+  error?: string
+  created: string
+  updated: string
+}
+export interface Source {
+  source_id: string
+  label: string
+  channel: string
+  description: string
+  configured: boolean
+  enabled: boolean
+  availability: string
+  configuration_message: string
+  capabilities: { capability_id: string; operation: string; arguments: Record<string, string> }[]
+  health?: { available: boolean; status: string; message: string; probe_run_id?: string }
+}
+export interface Step {
+  id: string
+  local_id: string
+  session_id: string
+  phase: string
+  status: string
+  capability_id: string
+  source_id: string
+  information_need?: string
+  action: { information_need: string }
+  args_template: Record<string, unknown>
+  args_resolved?: Record<string, unknown>
+  observation: Record<string, unknown>
+  depends_on: string[]
+  raw_refs: string[]
+  raw_observation_ref?: string
+  view_limited?: boolean
+  reused_from?: string
+  usage?: { physical_requests?: number; elapsed_seconds?: number }
+}
+export interface Event {
+  id: number
+  kind: string
+  actor: string
+  created: string
+  data: Record<string, unknown>
+}
+export interface Context {
+  id: string
+  session_id: string
+  role: string
+  tokens: string
+  created: string
+  messages?: { role: string; content: unknown }[]
+}
+export interface Validation {
+  planning_eligible: boolean
+  sufficiency: boolean
+  parameter_visibility: boolean
+  meaningful_actions: number
+  evidence_compositional: boolean
+  verification_level: string
+  optimality: string
+  pruned_steps: string[]
+  execution: { passed: boolean; issues: string[]; dependencies: { from: string; to: string; kind: string }[] }
+  necessity: { step_id: string; evidence_necessary: boolean; execution_necessary: boolean; missing_requirements: string[]; blocked_steps: string[] }[]
+  limitations: string[]
+}
+export interface SampleSummary {
+  id: string
+  run_id: string
+  group_id: string
+  collection: string
+  status: string
+  question: string
+  created: string
+  translated: boolean
+}
+export interface Sample {
+  sample_id: string
+  task_group_id: string
+  run_id: string
+  question: string
+  reference_answer: string
+  public_context: Record<string, unknown>
+  collection: string
+  status: string
+  task_type: string
+  validation: Validation
+  steps: Step[]
+  answer_quality: string
+  answer_review: { issues: string[] }
+  construction: { research_scope: string; note: string }
+  translation?: { question: string; reference_answer: string; public_context: Record<string, unknown> }
+  requirements: { requirement_id: string; description: string; evidence_steps: string[] }[]
+}
+export interface Dataset {
+  export_id: string
+  created: string
+  independent_samples: number
+  files: Record<string, number>
+  excluded: Record<string, number>
+  size_bytes: number
+}
+export interface SourceConfig {
+  enabled: boolean
+  base_url: string
+  path: string
+  api_key_env: string
+  knowledge_base_ids: string[]
+  extra: Record<string, unknown>
+}
+export interface Settings {
+  workspace: string
+  embedded_worker: boolean
+  allowed_origins: string[]
+  model: { base_url: string; model: string; api_key_env: string; context_window: number; work_tokens: number; output_tokens: number; safety_tokens: number; timeout: number; tokenize_url: string; extra_body: Record<string, unknown> }
+  sources: Record<string, SourceConfig>
+}

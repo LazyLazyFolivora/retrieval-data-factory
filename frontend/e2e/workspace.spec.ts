@@ -1,0 +1,76 @@
+import { expect, test } from '@playwright/test'
+
+// UI fixtures only: these tests never ask a production model to generate data.
+const budget={max_model_calls:28,max_tool_calls:32,max_total_tokens:350000,max_seconds:1200,max_candidates:6}
+const run={id:'fixture',research_scope:'Fixture research scope',status:'budget_exhausted',phase:'research',request:{research_scope:'Fixture research scope',target_count:1,source_ids:['pubmed'],time_range:'',budget,translate:true,allow_delegation:false},stats:{},usage:{},counts:{core:0},created:'2026-11-25T00:00:00Z',updated:'2026-11-25T00:00:00Z'}
+test.beforeEach(async({page})=>{
+  await page.route('**/api/**',async route=>{
+    const url=new URL(route.request().url()),path=url.pathname
+    let data:unknown=[]
+    if(path==='/api/health')data={status:'ok'}
+    else if(path==='/api/runs')data=route.request().method()==='POST'?run:[run]
+    else if(path==='/api/runs/fixture')data=run
+    else if(path.endsWith('/events'))data={events:[],cursor:0}
+    else if(path==='/api/sources')data=[{source_id:'pubmed',label:'PubMed',channel:'external',configured:true,enabled:true,capabilities:[]}]
+    else if(path==='/api/datasets')data=[{export_id:'fixture_export',independent_samples:1,size_bytes:128,files:{'dataset.jsonl':1,'dataset.zh.jsonl':1},excluded:{},created:run.created}]
+    else if(path==='/api/datasets/fixture_export/download'){
+      const filename=url.searchParams.get('filename')??'dataset.zip'
+      await route.fulfill({status:200,headers:{'Content-Type':'application/octet-stream','Content-Disposition':`attachment; filename="${filename}"`},body:'{"sample_id":"fixture"}\n'})
+      return
+    }
+    else if(path==='/api/samples')data=url.searchParams.has('run_id')?[]:[{id:'sample_fixture',run_id:'fixture',collection:'core',question:'A question based on observed evidence',translated:true,created:run.created}]
+    await route.fulfill({json:data})
+  })
+})
+
+test('renders workspace and submits a scope through the API',async({page})=>{
+  const errors:string[]=[];page.on('pageerror',e=>errors.push(String(e)))
+  await page.goto('/')
+  await expect(page.getByRole('heading',{name:'研究任务',exact:true})).toBeVisible()
+  await page.getByRole('link',{name:'新建研究',exact:true}).click()
+  await page.getByLabel('研究范围',{exact:true}).fill('A multi-entity research scope')
+  const request=page.waitForRequest(r=>r.url().endsWith('/api/runs')&&r.method()==='POST')
+  await page.getByRole('button',{name:'开始研究',exact:true}).click()
+  expect((await request).postDataJSON().research_scope).toBe('A multi-entity research scope')
+  await expect(page).toHaveURL(/\/runs\/fixture$/)
+  expect(errors).toEqual([])
+})
+
+test('changing from a filtered sample list reloads all samples',async({page})=>{
+  await page.goto('/samples?run_id=empty')
+  await expect(page.getByRole('heading',{name:'这里还没有问题'})).toBeVisible()
+  await page.getByRole('link',{name:'样本资料库',exact:true}).click()
+  await expect(page.getByRole('heading',{name:'A question based on observed evidence'})).toBeVisible()
+})
+
+test('resuming an exhausted run sends the edited total budget',async({page})=>{
+  await page.goto('/runs/fixture')
+  await page.getByLabel('模型调用',{exact:true}).fill('40')
+  const request=page.waitForRequest(r=>r.url().endsWith('/resume'))
+  await page.getByRole('button',{name:'恢复研究',exact:true}).click()
+  expect((await request).postDataJSON().budget.max_model_calls).toBe(40)
+})
+
+test('mobile workspace stays within the viewport',async({page})=>{
+  await page.setViewportSize({width:390,height:844})
+  await page.goto('/')
+  await expect(page.getByText('Fixture research scope',{exact:true})).toBeVisible()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true)
+})
+
+test('exports link to the correct English and Chinese JSONL resources',async({page})=>{
+  await page.goto('/datasets')
+  for(const [name,filename] of [['英文 JSONL','dataset.jsonl'],['中文 JSONL','dataset.zh.jsonl']]){
+    const link=page.getByRole('link',{name,exact:true})
+    await expect(link).toHaveAttribute('download',filename)
+    const href=await link.getAttribute('href')
+    expect(href).toBe(`/api/datasets/fixture_export/download?filename=${filename}`)
+    const resource=await page.evaluate(async url=>{
+      const response=await fetch(url!)
+      return {status:response.status,body:await response.text(),disposition:response.headers.get('content-disposition')}
+    },href)
+    expect(resource.status).toBe(200)
+    expect(resource.disposition).toContain(filename)
+    expect(JSON.parse(resource.body).sample_id).toBe('fixture')
+  }
+})

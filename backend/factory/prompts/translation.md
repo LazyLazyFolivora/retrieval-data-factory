@@ -1,0 +1,3 @@
+Translate the supplied English question, reference_answer and public_context explanatory text into Chinese for a paired dataset view.
+Preserve all entities/identifiers, quantitative values, dates, negative conditions, comparison groups, qualifications and citations. Do not add facts or improve the scientific claims. Preserve structured keys and ID values in public_context. Tool calls, actual query strings and original source quotes are NOT being translated.
+This is a translation-derived view, not a new question or an independently executed Chinese research trajectory. Output only the Translation schema JSON.

@@ -1,0 +1,778 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any, TypedDict
+
+import networkx as nx
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.graph import END, START, StateGraph
+
+from .context import ContextManager
+from .contracts import (
+    Action,
+    AnswerReview,
+    Decision,
+    QuestionDraft,
+    RunRequest,
+    TrajectoryAudit,
+    Translation,
+    utcnow,
+)
+from .model import BudgetExceeded, Gateway, ModelFailure
+from .sources.base import SourceError
+from .sources.registry import Registry
+from .store import Store, canonical, digest
+from .validation import assess, plan_graph, private_locator_issues, reference_ids
+
+PROMPTS = Path(__file__).parent / "prompts"
+
+
+def prompt(name: str) -> str:
+    return (PROMPTS / (name + ".md")).read_text(encoding="utf-8")
+
+
+class State(TypedDict):
+    run_id: str
+
+
+class Engine:
+    def __init__(self, store: Store, gateway: Gateway, registry: Registry, owner: str):
+        self.store, self.gateway, self.registry, self.owner = store, gateway, registry, owner
+        self.context = ContextManager(store, gateway, owner)
+
+    def write(self, run_id: str, **values: Any) -> None:
+        self.store.worker_update(run_id, self.owner, **values)
+
+    def cursor(self, run_id: str) -> dict[str, Any]:
+        return self.store.run(run_id)["cursor"]
+
+    def change(self, run_id: str, phase: str, **updates: Any) -> None:
+        cursor = self.cursor(run_id)
+        cursor.update(updates)
+        self.write(run_id, phase=phase, cursor=cursor)
+
+    def request(self, run_id: str) -> RunRequest:
+        return RunRequest.model_validate(self.store.run(run_id)["request"])
+
+    def session(self, run_id: str) -> str:
+        return run_id + ":research"
+
+    def replay_session(self, run_id: str) -> str:
+        cursor = self.cursor(run_id)
+        return f"{run_id}:candidate{cursor.get('candidate', 0)}:replay{cursor.get('variant', 0)}"
+
+    def catalog(self, run_id: str) -> list[dict[str, Any]]:
+        cursor = self.cursor(run_id)
+        if cursor.get("registry_ref"):
+            return self.store.get(cursor["registry_ref"])
+        return self.registry.candidates(self.request(run_id).source_ids)
+
+    async def route(self, state: State) -> str:
+        run_id = state["run_id"]
+        run = self.store.run(run_id)
+        if run["lease_owner"] != self.owner or run["status"] not in {"running", "pausing"}:
+            return END
+        if run["pause_requested"]:
+            self.write(run_id, status="paused")
+            return END
+        return run["phase"]
+
+    async def process(self, run_id: str) -> None:
+        graph = StateGraph(State)
+        nodes = {
+            "research": self.research,
+            "execute": self.execute,
+            "compose": self.compose,
+            "replay": self.replay,
+            "audit": self.audit,
+            "review": self.review,
+            "translate": self.translate,
+            "next": self.next_candidate,
+        }
+        graph.add_conditional_edges(START, self.route, {**{k: k for k in nodes}, END: END})
+        for name, function in nodes.items():
+
+            async def node(state: State, task=function) -> State:
+                start = time.monotonic()
+                current = self.store.run(state["run_id"])
+                if current["lease_owner"] != self.owner or current["pause_requested"]:
+                    return state
+                try:
+                    await task(state["run_id"])
+                finally:
+                    current = self.store.run(state["run_id"])
+                    if current["lease_owner"] == self.owner and current["status"] in {"running", "pausing"}:
+                        stats = current["stats"]
+                        stats["active_seconds"] = round(stats.get("active_seconds", 0) + time.monotonic() - start, 3)
+                        stats.update(self.store.usage(state["run_id"]))
+                        self.write(state["run_id"], stats=stats)
+                return state
+
+            graph.add_node(name, node)
+            graph.add_conditional_edges(name, self.route, {**{k: k for k in nodes}, END: END})
+        async with AsyncPostgresSaver.from_conn_string(self.store.checkpoint_conninfo) as saver:
+            await saver.setup()
+            compiled = graph.compile(checkpointer=saver)
+            await compiled.ainvoke(
+                {"run_id": run_id}, {"configurable": {"thread_id": run_id}, "recursion_limit": 200000}
+            )
+
+    async def research(self, run_id: str) -> None:
+        request, cursor = self.request(run_id), self.cursor(run_id)
+        if cursor.get("active_branch"):
+            await self.delegate(run_id, cursor["active_branch"]["subtask"])
+            return
+        if not cursor.get("registry_ref"):
+            catalog = self.registry.candidates(request.source_ids)
+            if not catalog:
+                raise SourceError("No configured source is available", "unavailable")
+            key = self.store.put(catalog)
+            self.change(run_id, "research", registry_ref=key, candidate=0, research_iteration=0)
+            self.store.event(
+                run_id, "registry.snapshot", {"registry_ref": key, "source_ids": [s["source_id"] for s in catalog]}
+            )
+            cursor = self.cursor(run_id)
+        if cursor.get("candidate", 0) >= request.budget.max_candidates:
+            self.write(run_id, status="completed_with_gaps", error="Candidate budget reached before target")
+            return
+        messages = await self.context.prepare(run_id, self.session(run_id), prompt("research"), self.catalog(run_id))
+        messages.append(
+            {
+                "role": "user",
+                "content": canonical(
+                    {
+                        "delegation_enabled": request.allow_delegation,
+                        "existing_questions": [row["question"] for row in self.store.samples(run_id)][:15],
+                        "progress": {
+                            "accepted_core": len(self.store.samples(run_id, "core")),
+                            "target_core": request.target_count,
+                            "notice": "Only accepted core samples count. Auxiliary, rejected and duplicate questions do not meet the requested target.",
+                        },
+                    }
+                ),
+            }
+        )
+        iteration = cursor.get("research_iteration", 0)
+        decision = await self.gateway.ask(run_id, self.session(run_id), "research", str(iteration), Decision, messages)
+        self.store.add_message(run_id, self.session(run_id), "assistant", decision.model_dump_json())
+        self.change(run_id, "research", research_iteration=iteration + 1)
+        self.store.event(run_id, "agent.decision", decision.model_dump(), self.session(run_id))
+        if decision.kind == "plan":
+            earlier = {s["local_id"] for s in self.store.steps(run_id, self.session(run_id))}
+            newly = {a.step_id for a in decision.actions}
+            if not decision.actions or earlier & newly:
+                self.feedback(run_id, "A plan needs new unique step IDs; prior steps are already recorded.")
+                return
+            graph = nx.DiGraph()
+            graph.add_nodes_from(newly)
+            for action in decision.actions:
+                deps = set(action.depends_on) | reference_ids(action.semantic_args)
+                if action.condition:
+                    deps.add(action.condition.from_step)
+                if not deps <= (earlier | newly):
+                    self.feedback(
+                        run_id,
+                        "A query references an observation not yet available. Use public inputs or prior results.",
+                    )
+                    return
+                graph.add_edges_from((p, action.step_id) for p in deps if p in newly)
+            if not nx.is_directed_acyclic_graph(graph):
+                self.feedback(run_id, "Proposed plan is cyclic; produce an acyclic partial plan.")
+                return
+            by_id = {a.step_id: a.model_dump() for a in decision.actions}
+            plan = [by_id[i] for i in nx.topological_sort(graph)]
+            self.change(run_id, "execute", pending_plan_ref=self.store.put(plan), pending_index=0)
+        elif decision.kind == "compose":
+            if not any(s["status"] == "succeeded" for s in self.store.steps(run_id, self.session(run_id))):
+                self.feedback(run_id, "No actual evidence has been observed. Retrieve before composing a question.")
+            else:
+                self.change(run_id, "compose")
+        elif decision.kind == "delegate":
+            if not request.allow_delegation or not decision.subtask.strip():
+                self.feedback(run_id, "Delegation is disabled or has no explicit subtask; continue your own research.")
+            else:
+                await self.delegate(run_id, decision.subtask)
+        else:
+            observed = len(self.store.steps(run_id, self.session(run_id)))
+            if observed > cursor.get("last_composed_step_count", 0):
+                self.store.event(run_id, "agent.research_finished", {"note": decision.note, "next": "compose"})
+                self.change(run_id, "compose")
+                return
+            self.store.event(run_id, "agent.stopped", {"reason": decision.note})
+            self.write(
+                run_id, status="completed_with_gaps", error=decision.note or "Research ended before requested target"
+            )
+
+    def feedback(self, run_id: str, message: str) -> None:
+        self.store.add_message(run_id, self.session(run_id), "user", message)
+        self.store.event(run_id, "agent.feedback", {"message": message})
+
+    async def execute(self, run_id: str) -> None:
+        cursor = self.cursor(run_id)
+        plan = self.store.get(cursor["pending_plan_ref"])
+        index = cursor["pending_index"]
+        if index >= len(plan):
+            self.change(run_id, "research")
+            return
+        action = Action.model_validate(plan[index])
+        self.gateway.check_budget(run_id, next_tool=not action.capability_id.startswith("context."))
+        steps = self.store.steps(run_id, self.session(run_id))
+        results = {s["local_id"]: s["observation"] for s in steps if s["status"] in {"succeeded", "empty"}}
+        step = await self.registry.execute(
+            action, run_id, self.session(run_id), "construction", results, self.request(run_id).source_ids
+        )
+        self.store.add_message(
+            run_id,
+            self.session(run_id),
+            "user",
+            canonical(
+                {
+                    "step_id": action.step_id,
+                    "source_id": step["source_id"],
+                    "status": step["status"],
+                    "actual_observation": step["observation"],
+                    "view_limited": step.get("view_limited", False),
+                }
+            ),
+        )
+        self.change(run_id, "execute" if index + 1 < len(plan) else "research", pending_index=index + 1)
+
+    async def compose(self, run_id: str) -> None:
+        cursor = self.cursor(run_id)
+        messages = await self.context.prepare(run_id, self.session(run_id), prompt("compose"), self.catalog(run_id))
+        messages.append(
+            {
+                "role": "user",
+                "content": "Produce one new evidence-compositional research question. You may propose at most one shorter alternative plan using available capabilities. Requirements' evidence_steps refer to the reference_plan IDs. Existing questions:\n"
+                + canonical([r["question"] for r in self.store.samples(run_id)]),
+            }
+        )
+        session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
+        draft = await self.gateway.ask(run_id, session, "compose", "draft", QuestionDraft, messages)
+
+        def plan_errors(value: QuestionDraft) -> list[str]:
+            try:
+                plan_graph(value.reference_plan)
+                errors = private_locator_issues(value)
+                for alternative in value.alternative_plans:
+                    plan_graph(alternative)
+                    errors.extend(private_locator_issues(value.model_copy(update={"reference_plan": alternative})))
+                return errors
+            except ValueError as exc:
+                return [str(exc)]
+
+        errors = plan_errors(draft)
+        if errors:
+            draft = await self.gateway.ask(
+                run_id,
+                session,
+                "compose",
+                "plan_repair",
+                QuestionDraft,
+                [
+                    *messages,
+                    {"role": "assistant", "content": draft.model_dump_json()},
+                    {
+                        "role": "user",
+                        "content": "Repair only the executable plan and evidence-step references, once. Preserve the question if possible. Use concept searches based on public question, then nested JSON from_step/path references; do not add private IDs to public_context. Errors: "
+                        + canonical(errors),
+                    },
+                ],
+            )
+        try:
+            plan_graph(draft.reference_plan)
+            issues = private_locator_issues(draft)
+            if issues:
+                raise ValueError("; ".join(issues))
+            for alternative in draft.alternative_plans:
+                plan_graph(alternative)
+                issues = private_locator_issues(draft.model_copy(update={"reference_plan": alternative}))
+                if issues:
+                    raise ValueError("Alternative plan: " + "; ".join(issues))
+        except ValueError as exc:
+            self.store.artifact(run_id, "draft.invalid_plan", {"draft": draft.model_dump(), "error": str(exc)})
+            self.feedback(run_id, "Question candidate had an invalid plan: " + str(exc))
+            self.change(run_id, "next", rejected_reason=str(exc))
+            return
+        self.change(
+            run_id,
+            "replay",
+            draft_ref=self.store.put(draft.model_dump()),
+            variant=0,
+            replay_index=0,
+            variant_refs=[],
+            review_ref=None,
+            sample_id=None,
+            last_composed_step_count=len(self.store.steps(run_id, self.session(run_id))),
+        )
+        self.store.event(
+            run_id,
+            "question.drafted",
+            {
+                "question": draft.question,
+                "task_type": draft.task_type,
+                "reference_steps": len(draft.reference_plan),
+                "draft_ref": self.cursor(run_id)["draft_ref"],
+            },
+            "compose",
+        )
+
+    def draft(self, run_id: str) -> QuestionDraft:
+        return QuestionDraft.model_validate(self.store.get(self.cursor(run_id)["draft_ref"]))
+
+    def active_draft(self, run_id: str) -> QuestionDraft:
+        draft = self.draft(run_id)
+        variant = self.cursor(run_id).get("variant", 0)
+        return (
+            draft if variant == 0 else draft.model_copy(update={"reference_plan": draft.alternative_plans[variant - 1]})
+        )
+
+    async def replay(self, run_id: str) -> None:
+        draft, cursor = self.active_draft(run_id), self.cursor(run_id)
+        graph = plan_graph(draft.reference_plan)
+        ids = list(nx.topological_sort(graph))
+        index = cursor.get("replay_index", 0)
+        if index >= len(ids):
+            self.change(run_id, "audit")
+            return
+        actions = {a.step_id: a for a in draft.reference_plan}
+        action = actions[ids[index]]
+        self.gateway.check_budget(run_id, next_tool=not action.capability_id.startswith("context."))
+        session = self.replay_session(run_id)
+        earlier = self.store.steps(run_id, session)
+        results = {s["local_id"]: s["observation"] for s in earlier if s["status"] in {"succeeded", "empty"}}
+        self.store.artifact(
+            run_id,
+            "public_replay_state",
+            {
+                "question": draft.question,
+                "public_context": draft.public_context,
+                "session_id": session,
+                "before_step": action.step_id,
+                "visible_step_ids": list(results),
+                "catalog_ref": cursor["registry_ref"],
+                "input_view_kind": "public_replay_state",
+            },
+        )
+        await self.registry.execute(
+            action, run_id, session, "reference_replay", results, self.request(run_id).source_ids
+        )
+        self.change(run_id, "replay" if index + 1 < len(ids) else "audit", replay_index=index + 1)
+
+    async def audit(self, run_id: str) -> None:
+        draft, cursor = self.active_draft(run_id), self.cursor(run_id)
+        steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.replay_session(run_id))}.values())
+        messages = [
+            {"role": "system", "content": prompt("audit")},
+            {
+                "role": "user",
+                "content": canonical(
+                    {
+                        "question": draft.question,
+                        "public_context": draft.public_context,
+                        "requirements": [r.model_dump() for r in draft.requirements],
+                        "actual_steps": [
+                            {
+                                "step_id": s["local_id"],
+                                "action": s["action"],
+                                "capability_id": s["capability_id"],
+                                "args_template": s["args_template"],
+                                "args_resolved": s.get("args_resolved"),
+                                "status": s["status"],
+                                "observation": s["observation"],
+                            }
+                            for s in steps
+                        ],
+                    }
+                ),
+            },
+        ]
+        audit = await self.gateway.ask(
+            run_id,
+            self.replay_session(run_id),
+            "trajectory_audit",
+            "audit",
+            TrajectoryAudit,
+            messages,
+            output_tokens=5000,
+        )
+        validation = assess(draft, steps, audit)
+        variant_payload = {
+            "variant": cursor.get("variant", 0),
+            "plan": [a.model_dump() for a in draft.reference_plan],
+            "steps": steps,
+            "validation": validation,
+        }
+        key = self.store.put(variant_payload)
+        refs = list(cursor.get("variant_refs", []))
+        if key not in refs:
+            refs.append(key)
+        self.store.event(
+            run_id,
+            "trajectory.audited",
+            {
+                "variant": cursor.get("variant", 0),
+                "planning_eligible": validation["planning_eligible"],
+                "meaningful_actions": validation["meaningful_actions"],
+                "validation_ref": self.store.put(validation),
+            },
+            "validation",
+        )
+        current_variant = cursor.get("variant", 0)
+        remaining_calls = self.request(run_id).budget.max_model_calls - self.store.usage(run_id)["model_calls"]
+        if current_variant < len(self.draft(run_id).alternative_plans) and remaining_calls >= 4:
+            self.change(run_id, "replay", variant=current_variant + 1, replay_index=0, variant_refs=refs)
+        else:
+            self.change(run_id, "review", variant_refs=refs)
+
+    async def review(self, run_id: str) -> None:
+        cursor, draft = self.cursor(run_id), self.draft(run_id)
+        stable_sample_id = "sample_" + digest({"run_id": run_id, "candidate": cursor.get("candidate", 0)})[:24]
+        try:
+            existing_sample = self.store.sample(stable_sample_id)
+        except KeyError:
+            existing_sample = None
+        if existing_sample:
+            self.change(
+                run_id,
+                "translate" if self.request(run_id).translate and not existing_sample.get("translation") else "next",
+                sample_id=stable_sample_id,
+            )
+            return
+        variants = [self.store.get(key) for key in cursor["variant_refs"]]
+        eligible = [v for v in variants if v["validation"]["planning_eligible"]]
+        selected = min(eligible, key=lambda v: len(v["validation"]["retained_step_ids"])) if eligible else variants[0]
+        validation = selected["validation"]
+        retained = set(validation["retained_step_ids"])
+        steps = [s for s in selected["steps"] if s["id"] in validation["retained_execution_ids"]]
+        if not steps:
+            steps = list({s["local_id"]: s for s in selected["steps"]}.values())
+        review = AnswerReview(quality="needs_review", issues=["Lightweight answer check not completed"])
+        try:
+            review = await self.gateway.ask(
+                run_id,
+                f"{run_id}:candidate{cursor.get('candidate', 0)}",
+                "answer_review",
+                "once",
+                AnswerReview,
+                [
+                    {"role": "system", "content": prompt("review")},
+                    {
+                        "role": "user",
+                        "content": canonical(
+                            {
+                                "question": draft.question,
+                                "reference_answer": draft.reference_answer,
+                                "evidence": [
+                                    {"step_id": s["local_id"], "observation": s["observation"]} for s in steps
+                                ],
+                            }
+                        ),
+                    },
+                ],
+                output_tokens=2400,
+                repair=False,
+            )
+        except (ModelFailure, BudgetExceeded) as exc:
+            self.store.event(run_id, "answer_review.not_completed", {"reason": str(exc)}, "review")
+        if review.revised_answer:
+            draft = draft.model_copy(update={"reference_answer": review.revised_answer})
+        if validation["planning_eligible"]:
+            collection, status = "core", "accepted"
+        elif validation["sufficiency"] and validation["parameter_visibility"] and validation["execution"]["passed"]:
+            collection, status = "incidental", "non_core"
+        elif (
+            validation["parameter_visibility"]
+            and validation["execution"]["passed"]
+            and validation["support_matrix_valid"]
+            and validation["audit"]["task_clear"]
+        ):
+            collection, status = "auxiliary", "unverified"
+        else:
+            self.store.artifact(
+                run_id,
+                "candidate.rejected",
+                {"draft": draft.model_dump(), "variants": variants, "answer_review": review.model_dump()},
+            )
+            self.feedback(
+                run_id,
+                "Candidate was not usable: "
+                + canonical(
+                    {
+                        "sufficiency": validation["sufficiency"],
+                        "parameter_visibility": validation["parameter_visibility"],
+                        "issues": [
+                            *validation["audit"]["parameter_issues"],
+                            *validation["execution"]["issues"],
+                            *validation.get("locator_issues", []),
+                        ],
+                        "missing_requirements": [r for r in validation["audit"]["grounding"] if not r["supported"]],
+                        "task_clear": validation["audit"]["task_clear"],
+                    }
+                ),
+            )
+            self.change(run_id, "next", rejected_reason="Parameter visibility or reference execution failed")
+            return
+        # Exact public task deduplication, independent of source result ordering.
+        normalized_question = " ".join(draft.question.casefold().split())
+        fingerprint = digest({"question": normalized_question, "context": draft.public_context})
+
+        # Original record identities group evidence-equivalent rewrites conservatively.
+        def record_ids(value):
+            if isinstance(value, dict):
+                return {
+                    str(v)
+                    for k, v in value.items()
+                    if k in {"record_id", "pmid", "pmcid", "doi", "url"} and isinstance(v, (str, int))
+                } | set().union(*(record_ids(v) for v in value.values()))
+            if isinstance(value, list):
+                return set().union(*(record_ids(v) for v in value)) if value else set()
+            return set()
+
+        identities = sorted(set().union(*(record_ids(s["observation"]) for s in steps)))
+        group_id = (
+            "task_"
+            + digest(
+                identities
+                or sorted(
+                    {s["source_id"] + ":" + digest(s["observation"]) for s in steps if s["status"] == "succeeded"}
+                )
+            )[:24]
+        )
+        actual_plan = validation["normalized_plan"]
+        supports = {r["requirement_id"]: r for r in validation["audit"]["grounding"]}
+        requirements = []
+        for requirement in draft.requirements:
+            row = supports.get(requirement.requirement_id, {})
+            sets = [set(ids) for ids in row.get("support_sets", []) if set(ids) <= retained]
+            requirements.append(
+                {
+                    "requirement_id": requirement.requirement_id,
+                    "description": requirement.description,
+                    "evidence_steps": sorted(min(sets, key=len)) if sets else [],
+                    "support_sets": [sorted(ids) for ids in sets],
+                    "grounding": row,
+                }
+            )
+        sample = {
+            "schema_version": "1.0",
+            "sample_id": stable_sample_id,
+            "task_group_id": group_id,
+            "fingerprint": fingerprint,
+            "run_id": run_id,
+            "question": draft.question,
+            "public_context": draft.public_context,
+            "reference_answer": draft.reference_answer,
+            "task_type": draft.task_type,
+            "collection": collection,
+            "status": status,
+            "outcome": "answered" if collection != "auxiliary" else "insufficient_evidence",
+            "termination_reason": "declared_information_requirements_met"
+            if collection != "auxiliary"
+            else "declared_requirements_not_established",
+            "reference_plan": actual_plan,
+            "steps": steps,
+            "requirements": requirements,
+            "validation": validation,
+            "answer_quality": review.quality,
+            "answer_supervision_eligible": review.quality == "evidence_consistent" and not review.revised_answer,
+            "answer_review": review.model_dump(),
+            "alternatives": [
+                {"variant": v["variant"], "plan": v["plan"], "validation": v["validation"], "steps": v["steps"]}
+                for v in variants
+                if v is not selected
+            ],
+            "selection_criterion": "fewest retained semantic actions among actually executed eligible candidates; not minimum time or money",
+            "catalog_views": {"all": self.catalog(run_id)},
+            "decision_contexts": [],
+            "environment": {
+                "capability_catalog_version": "1.0",
+                "registry_snapshot_id": cursor["registry_ref"],
+                "as_of": utcnow(),
+            },
+            "construction": {
+                "research_scope": self.request(run_id).research_scope,
+                "note": draft.construction_note,
+                "research_session": self.session(run_id),
+                "decision_origin": "verified_reference",
+                "input_view_kind": "public_replay_state",
+                "prompt_versions": {
+                    name: digest(prompt(name)) for name in ("research", "compose", "audit", "review", "translation")
+                },
+            },
+            "created": utcnow(),
+        }
+        sample_id = self.store.save_sample(run_id, sample)
+        self.store.event(
+            run_id,
+            "sample.saved" if sample_id else "sample.duplicate",
+            {"sample_id": sample_id, "question": draft.question, "collection": collection},
+        )
+        self.feedback(
+            run_id,
+            "Candidate result: "
+            + canonical(
+                {
+                    "question": draft.question,
+                    "collection": collection,
+                    "duplicate": sample_id is None,
+                    "next_instruction": "Seek a different information combination, not a paraphrase.",
+                }
+            ),
+        )
+        self.change(
+            run_id, "translate" if sample_id and self.request(run_id).translate else "next", sample_id=sample_id
+        )
+
+    async def translate(self, run_id: str) -> None:
+        cursor = self.cursor(run_id)
+        sample_id = cursor.get("sample_id")
+        if not sample_id:
+            self.change(run_id, "next")
+            return
+        sample = self.store.sample(sample_id)
+        if sample.get("translation"):
+            self.change(run_id, "next")
+            return
+        translation = await self.gateway.ask(
+            run_id,
+            f"{run_id}:translation:{sample_id}",
+            "translation",
+            "zh",
+            Translation,
+            [
+                {"role": "system", "content": prompt("translation")},
+                {
+                    "role": "user",
+                    "content": canonical(
+                        {
+                            "question": sample["question"],
+                            "reference_answer": sample["reference_answer"],
+                            "public_context": sample["public_context"],
+                        }
+                    ),
+                },
+            ],
+            output_tokens=5000,
+        )
+        self.store.set_translation(
+            sample_id,
+            {
+                **translation.model_dump(),
+                "canonical_sample_id": sample_id,
+                "language": "zh",
+                "text_origin": "translation",
+                "model": self.gateway.config.model,
+                "source_version": sample["fingerprint"],
+                "created": utcnow(),
+            },
+        )
+        self.store.event(run_id, "translation.completed", {"sample_id": sample_id}, "translation")
+        if cursor.get("translation_only"):
+            self.write(run_id, status="completed")
+        else:
+            self.change(run_id, "next")
+
+    async def next_candidate(self, run_id: str) -> None:
+        core = [r for r in self.store.samples(run_id) if r["collection"] == "core"]
+        if len(core) >= self.request(run_id).target_count:
+            self.write(run_id, status="completed")
+            self.store.event(run_id, "run.completed", {"core_samples": len(core), "usage": self.store.usage(run_id)})
+            return
+        self.change(run_id, "research", candidate=self.cursor(run_id).get("candidate", 0) + 1)
+
+    async def delegate(self, run_id: str, subtask: str) -> None:
+        cursor = self.cursor(run_id)
+        branch = cursor.get("active_branch")
+        if not branch:
+            branches = cursor.get("delegations", 0)
+            if branches >= 2:
+                self.feedback(run_id, "Delegation limit reached; continue with available findings.")
+                return
+            branch = {
+                "session": f"{run_id}:branch{branches + 1}",
+                "subtask": subtask,
+                "iteration": 0,
+                "index": 0,
+                "plan_ref": None,
+            }
+            self.change(run_id, "research", active_branch=branch, delegations=branches + 1)
+            self.store.add_message(run_id, branch["session"], "user", canonical({"subtask": subtask}))
+            self.store.event(
+                run_id,
+                "subtask.started",
+                {"session_id": branch["session"], "goal": subtask, "parent_session": self.session(run_id)},
+            )
+        session = branch["session"]
+        while branch["iteration"] < 3:
+            if not branch["plan_ref"]:
+                self.gateway.check_budget(run_id)
+                messages = await self.context.prepare(
+                    run_id,
+                    session,
+                    prompt("research")
+                    + "\nWork only on the delegated subtask. Do not delegate. At most 3 actions per plan. Stop when sufficient.",
+                    self.catalog(run_id),
+                )
+                decision = await self.gateway.ask(
+                    run_id, session, "branch_research", str(branch["iteration"]), Decision, messages
+                )
+                self.store.add_message(run_id, session, "assistant", decision.model_dump_json())
+                if decision.kind != "plan":
+                    break
+                existing = {s["local_id"] for s in self.store.steps(run_id, session)}
+                if existing & {a.step_id for a in decision.actions}:
+                    self.store.add_message(run_id, session, "user", "Use new step IDs; previous actions are immutable.")
+                    branch["iteration"] += 1
+                    self.change(run_id, "research", active_branch=branch)
+                    continue
+                branch["plan_ref"] = self.store.put([a.model_dump() for a in decision.actions])
+                branch["index"] = 0
+                self.change(run_id, "research", active_branch=branch)
+            actions = self.store.get(branch["plan_ref"])
+            while branch["index"] < len(actions):
+                action = Action.model_validate(actions[branch["index"]])
+                self.gateway.check_budget(run_id, next_tool=not action.capability_id.startswith("context."))
+                results = {
+                    s["local_id"]: s["observation"]
+                    for s in self.store.steps(run_id, session)
+                    if s["status"] in {"succeeded", "empty"}
+                }
+                step = await self.registry.execute(
+                    action, run_id, session, "delegated_construction", results, self.request(run_id).source_ids
+                )
+                self.store.add_message(
+                    run_id,
+                    session,
+                    "user",
+                    canonical(
+                        {"step_id": action.step_id, "status": step["status"], "observation": step["observation"]}
+                    ),
+                )
+                branch["index"] += 1
+                self.change(run_id, "research", active_branch=branch)
+            branch.update(iteration=branch["iteration"] + 1, index=0, plan_ref=None)
+            self.change(run_id, "research", active_branch=branch)
+        branch_steps = self.store.steps(run_id, session)
+        handoff = {
+            "session_id": session,
+            "subtask": subtask,
+            "findings": [
+                {
+                    "branch_step_id": s["id"],
+                    "step_id": s["local_id"],
+                    "status": s["status"],
+                    "observation": s["observation"],
+                }
+                for s in branch_steps
+            ],
+            "notice": "Construction material only. Reference plans must rediscover public parameters.",
+        }
+        self.store.add_message(run_id, self.session(run_id), "user", canonical(handoff))
+        self.store.event(
+            run_id,
+            "subtask.completed",
+            {"session_id": session, "handoff_ref": self.store.put(handoff), "step_count": len(branch_steps)},
+        )
+        self.change(run_id, "research", active_branch=None)

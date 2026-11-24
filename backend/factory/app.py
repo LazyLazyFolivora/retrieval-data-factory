@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from .contracts import Action, Budget, ExportRequest, RunRequest, uid
+from .exporter import export_dataset
+from .settings import Settings, load_settings, save_settings
+from .store import Store, canonical
+from .worker import Worker
+
+
+class ResumeRequest(BaseModel):
+    budget: Budget | None = None
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    initial = settings or load_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        store = Store(initial.workspace_path, initial.database)
+        async with httpx.AsyncClient(
+            trust_env=False,
+            headers={"User-Agent": "RetrievalDataFactory/0.1"},
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+        ) as client:
+            worker = Worker(initial, store, client)
+            app.state.settings, app.state.store, app.state.worker = initial, store, worker
+            app.state.source_health = {}
+            task = asyncio.create_task(worker.serve()) if initial.embedded_worker else None
+            app.state.worker_task = task
+            try:
+                yield
+            finally:
+                await worker.stop()
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                store.close()
+
+    app = FastAPI(
+        title="Retrieval Data Factory",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=initial.allowed_origins,
+        allow_methods=["GET", "POST", "PUT"],
+        allow_headers=["Content-Type"],
+    )
+
+    def store() -> Store:
+        return app.state.store
+
+    def find_run(run_id: str) -> dict[str, Any]:
+        try:
+            return store().run(run_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Run not found") from exc
+
+    @app.get("/api/health")
+    async def health():
+        task = app.state.worker_task
+        return {
+            "status": "worker_failed" if task and task.done() and not task.cancelled() else "ok",
+            "version": "0.1.0",
+            "workspace": str(store().root),
+            "embedded_worker": app.state.settings.embedded_worker,
+            "running": sum(r["status"] in {"running", "pausing"} for r in store().runs()),
+        }
+
+    @app.get("/api/model/health")
+    async def model_health():
+        return await app.state.worker.gateway.health()
+
+    @app.get("/api/sources")
+    async def sources():
+        return [
+            {**row, "health": app.state.source_health.get(row["source_id"])}
+            for row in app.state.worker.registry.catalog()
+        ]
+
+    @app.post("/api/sources/{source_id}/check")
+    async def check_source(source_id: str):
+        catalog = app.state.worker.registry.catalog()
+        profile = next((s for s in catalog if s["source_id"] == source_id), None)
+        if not profile:
+            raise HTTPException(404, "Unknown source")
+        if not profile["configured"]:
+            result = {"available": False, "status": "unavailable", "message": profile["configuration_message"]}
+        else:
+            checks = {
+                "primekg": ("graph.resolve", {"name": "EGFR", "limit": 2}),
+                "ctd": ("external.records.search", {"query": "lung cancer", "limit": 1}),
+                "pubmed": ("external.documents.search", {"query": "EGFR", "limit": 1}),
+                "europe_pmc": ("external.documents.search", {"query": "EGFR", "limit": 1}),
+                "hgnc": ("external.records.lookup", {"name": "EGFR"}),
+                "ncbi_gene": ("external.records.lookup", {"id": "1956"}),
+                "ensembl": ("external.records.lookup", {"id": "ENSG00000146648"}),
+                "pubtator": ("external.documents.read", {"id": "33795871", "limit": 1}),
+                "web": ("external.documents.search", {"query": "EGFR cancer research", "limit": 1}),
+                "fda_labels": ("external.records.search", {"query": "osimertinib", "limit": 1}),
+                "fda_approvals": ("external.records.search", {"query": "TAGRISSO", "limit": 1}),
+                "doi_fulltext": ("external.documents.read", {"doi": "10.1038/s41586-020-03151-3", "limit": 1}),
+            }
+            capability, args = checks[source_id]
+            probe_owner = uid("probe_")
+            probe = store().create_run(
+                RunRequest(research_scope="Source connectivity check: " + source_id, target_count=1),
+                status="checking",
+                phase="source_check",
+                lease_owner=probe_owner,
+            )
+            try:
+                step = await app.state.worker.registry.execute(
+                    Action(step_id="check", capability_id=capability, source_id=source_id, semantic_args=args),
+                    probe["id"],
+                    probe["id"] + ":check",
+                    "source_check",
+                    {},
+                    [source_id],
+                )
+                result = {
+                    "available": step["status"] in {"succeeded", "empty"},
+                    "status": step["status"],
+                    "probe_run_id": probe["id"],
+                    "message": step["observation"].get("error", "Connection and response recorded"),
+                }
+                store().update_run(probe["id"], status="checked", stats=store().usage(probe["id"]))
+            except asyncio.CancelledError:
+                store().interrupt_calls(probe["id"], probe_owner)
+                store().update_run(probe["id"], status="failed", error="Source check interrupted")
+                raise
+            except Exception as exc:
+                result = {"available": False, "status": "failed", "message": str(exc)[:700]}
+                store().update_run(probe["id"], status="failed", error=str(exc)[:1000])
+            finally:
+                store().release(probe["id"], probe_owner)
+        app.state.source_health[source_id] = result
+        return result
+
+    @app.get("/api/settings")
+    async def settings_view():
+        return app.state.settings.model_dump()
+
+    @app.put("/api/settings")
+    async def settings_update(value: Settings):
+        if any(r["status"] in {"running", "pausing", "queued", "checking"} for r in store().runs()):
+            raise HTTPException(409, "Pause active/queued runs before changing source or model configuration")
+        if value.workspace_path != store().root:
+            raise HTTPException(409, "Changing workspace requires restarting the API/worker")
+        if (
+            value.embedded_worker != app.state.settings.embedded_worker
+            or value.allowed_origins != app.state.settings.allowed_origins
+            or value.database != app.state.settings.database
+        ):
+            raise HTTPException(409, "Changing worker mode or allowed origins requires a restart")
+        save_settings(value)
+        app.state.settings = value
+        app.state.worker.settings = value
+        app.state.worker.gateway.config = value.model
+        app.state.worker.registry.settings = value
+        app.state.source_health = {}
+        return {"saved": True}
+
+    @app.post("/api/runs", status_code=201)
+    async def create_run(value: RunRequest):
+        known = {p["source_id"] for p in app.state.worker.registry.catalog()}
+        if not set(value.source_ids) <= known:
+            raise HTTPException(422, "Run selected an unknown source")
+        if not app.state.worker.registry.candidates(value.source_ids):
+            raise HTTPException(422, "No configured source selected")
+        return store().create_run(value)
+
+    @app.get("/api/runs")
+    async def runs():
+        return [r for r in store().runs() if r["phase"] != "source_check" and r["status"] != "checked"]
+
+    @app.get("/api/runs/{run_id}")
+    async def run_detail(run_id: str):
+        run = find_run(run_id)
+        samples = store().samples(run_id)
+        run["usage"] = store().usage(run_id)
+        run["counts"] = {
+            key: sum(s["collection"] == key for s in samples) for key in ("core", "auxiliary", "incidental")
+        }
+        run["translation_pending"] = sum(not s["translation_ref"] for s in samples)
+        return run
+
+    @app.post("/api/runs/{run_id}/pause")
+    async def pause(run_id: str):
+        run = find_run(run_id)
+        if run["status"] == "queued":
+            store().update_run(run_id, status="paused", pause_requested=1)
+        elif run["status"] in {"running", "pausing"}:
+            store().update_run(run_id, status="pausing", pause_requested=1)
+        elif run["status"] != "paused":
+            raise HTTPException(409, "Run is not active")
+        return find_run(run_id)
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume(run_id: str, value: ResumeRequest | None = None):
+        run = find_run(run_id)
+        if run["status"] not in {"paused", "failed", "budget_exhausted", "completed_with_gaps"}:
+            raise HTTPException(409, "Run cannot be resumed from this state")
+        cursor = run["cursor"]
+        cursor["attempt"] = cursor.get("attempt", 0) + 1
+        if run["status"] == "completed_with_gaps":
+            run["phase"] = "research"
+        request = RunRequest.model_validate(run["request"])
+        if value and value.budget:
+            request = request.model_copy(update={"budget": value.budget})
+        with store().connect() as db:
+            updated = db.execute(
+                "UPDATE runs SET status='queued',pause_requested=0,lease_owner=NULL,lease_until=NULL,error=NULL,cursor=%s,phase=%s,request=%s WHERE id=%s AND status=%s",
+                (canonical(cursor), run["phase"], request.model_dump_json(), run_id, run["status"]),
+            ).rowcount
+        if not updated:
+            raise HTTPException(409, "Run state changed; refresh before resuming")
+        store().event(
+            run_id,
+            "run.resumed",
+            {
+                "new_attempt": cursor["attempt"],
+                "notice": "Any uncertain read-only requests get a separately recorded attempt; completed observations are reused.",
+            },
+        )
+        return find_run(run_id)
+
+    @app.get("/api/runs/{run_id}/events")
+    async def events(run_id: str, after: int = Query(default=0, ge=0)):
+        find_run(run_id)
+        values = store().events(run_id, after)
+        return {"events": values, "cursor": values[-1]["id"] if values else after}
+
+    @app.get("/api/runs/{run_id}/steps")
+    async def steps(run_id: str):
+        find_run(run_id)
+        return store().steps(run_id)
+
+    @app.get("/api/runs/{run_id}/contexts")
+    async def contexts(run_id: str):
+        find_run(run_id)
+        return store().contexts(run_id)
+
+    @app.get("/api/contexts/{context_id}")
+    async def context_detail(context_id: str):
+        with store().connect() as db:
+            row = db.execute("SELECT * FROM contexts WHERE id=%s", (context_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Context not found")
+        result = {**dict(row), "manifest": store().get(row["manifest_ref"])}
+        result["messages"] = [
+            {"role": m["role"], "content": store().get(m["content_ref"])} for m in result["manifest"]["messages"]
+        ]
+        return result
+
+    @app.get("/api/samples")
+    async def samples(run_id: str | None = None, collection: str | None = None):
+        values = [r for r in store().samples(run_id, collection) if r["collection"] != "diagnostic"]
+        return [
+            {k: v for k, v in row.items() if k not in {"payload_ref", "translation_ref"}}
+            | {"translated": bool(row["translation_ref"])}
+            for row in values
+        ]
+
+    @app.get("/api/samples/{sample_id}")
+    async def sample_detail(sample_id: str):
+        try:
+            return store().sample(sample_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Sample not found") from exc
+
+    @app.post("/api/samples/{sample_id}/translate")
+    async def retry_translation(sample_id: str):
+        try:
+            sample = store().sample(sample_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Sample not found") from exc
+        if sample.get("translation"):
+            return {"completed": True, "sample_id": sample_id}
+        job = store().create_run(
+            RunRequest(research_scope="Translate existing sample " + sample_id, target_count=1),
+            phase="translate",
+            cursor={"translation_only": True, "sample_id": sample_id},
+        )
+        return {"run_id": job["id"], "sample_id": sample_id}
+
+    @app.post("/api/datasets/export")
+    async def dataset_export(value: ExportRequest):
+        return await asyncio.to_thread(export_dataset, store(), value)
+
+    @app.get("/api/datasets")
+    async def datasets():
+        with store().connect() as db:
+            return [
+                json.loads(row["payload"]) for row in db.execute("SELECT payload FROM exports ORDER BY created DESC")
+            ]
+
+    @app.get("/api/datasets/{export_id}/download")
+    async def download(export_id: str, filename: str = "dataset.zip"):
+        with store().connect() as db:
+            row = db.execute("SELECT payload FROM exports WHERE id=%s", (export_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Export not found")
+        metadata = json.loads(row["payload"])
+        if filename not in {"dataset.zip", "manifest.json", *metadata["files"].keys()}:
+            raise HTTPException(404, "File is not part of this export")
+        return FileResponse(store().root / "exports" / export_id / filename, filename=filename)
+
+    @app.get("/api/materials/{content_digest}")
+    async def material(content_digest: str):
+        try:
+            return store().get(content_digest)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(404, "Material not found") from exc
+
+    return app
