@@ -9,9 +9,11 @@ import SamplesView from './views/SamplesView.vue'
 import SampleView from './views/SampleView.vue'
 import DatasetsView from './views/DatasetsView.vue'
 import SourcesView from './views/SourcesView.vue'
+import ProductionsView from './views/ProductionsView.vue'
 import './style.css'
 
 const router = createRouter({ history: createWebHistory(), routes: [
+  { path: '/productions', component: ProductionsView, meta: { section: '持续生产' } },
   { path: '/', component: RunsView, meta: { section: '研究任务' } },
   { path: '/runs/new', component: NewRunView, meta: { section: '新建研究' } },
   { path: '/runs/:id', component: RunView, meta: { section: '研究详情' } },

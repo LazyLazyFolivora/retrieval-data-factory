@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,25 @@ class Store:
             CREATE INDEX IF NOT EXISTS samples_run ON samples(run_id,collection);
             CREATE TABLE IF NOT EXISTS exports(
               id TEXT PRIMARY KEY,status TEXT NOT NULL,payload TEXT NOT NULL,created TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS productions(
+              id TEXT PRIMARY KEY,config TEXT NOT NULL,status TEXT NOT NULL,
+              created TEXT NOT NULL,updated TEXT NOT NULL,error TEXT);
+            ALTER TABLE productions ADD COLUMN IF NOT EXISTS reset_at TEXT NOT NULL DEFAULT '';
+            CREATE TABLE IF NOT EXISTS production_scopes(
+              id TEXT PRIMARY KEY,production_id TEXT NOT NULL REFERENCES productions(id),
+              fingerprint TEXT NOT NULL,payload TEXT NOT NULL,created TEXT NOT NULL,
+              UNIQUE(production_id,fingerprint));
+            CREATE TABLE IF NOT EXISTS production_jobs(
+              run_id TEXT PRIMARY KEY REFERENCES runs(id),production_id TEXT NOT NULL REFERENCES productions(id),
+              kind TEXT NOT NULL,scope_id TEXT UNIQUE REFERENCES production_scopes(id),
+              budget_day TEXT NOT NULL,reserved_tokens BIGINT NOT NULL,result TEXT);
+            CREATE INDEX IF NOT EXISTS production_jobs_parent ON production_jobs(production_id);
+            CREATE INDEX IF NOT EXISTS production_scopes_parent ON production_scopes(production_id,created);
+            CREATE TABLE IF NOT EXISTS resource_leases(
+              resource TEXT NOT NULL,owner TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL,
+              PRIMARY KEY(resource,owner));
+            CREATE TABLE IF NOT EXISTS request_pacing(host TEXT PRIMARY KEY,next_at DOUBLE PRECISION NOT NULL);
+            INSERT INTO schema_version VALUES(2) ON CONFLICT DO NOTHING;
             """)
 
     @contextmanager
@@ -147,10 +166,11 @@ class Store:
         cursor: dict | None = None,
         lease_owner: str | None = None,
         lease_seconds: float = 300,
+        connection: Connection | None = None,
     ) -> dict[str, Any]:
         run_id, now = uid("run_"), utcnow()
         event_ref = self.put(request.model_dump())
-        with self.connect() as db:
+        with nullcontext(connection) if connection is not None else self.connect() as db:
             db.execute(
                 "INSERT INTO runs(id,research_scope,request,status,phase,cursor,created,updated,lease_owner,lease_until) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (
@@ -170,7 +190,33 @@ class Store:
                 "INSERT INTO events(run_id,kind,actor,data_ref,created) VALUES(%s,%s,%s,%s,%s)",
                 (run_id, "run.created", "runtime", event_ref, now),
             )
-        return self.run(run_id)
+            row = db.execute("SELECT * FROM runs WHERE id=%s", (run_id,)).fetchone()
+        return self._run(row)
+
+    def acquire_resource(self, resource: str, owner: str, capacity: int, ttl: float) -> bool:
+        with self.connect() as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (resource,))
+            db.execute("DELETE FROM resource_leases WHERE resource=%s AND expires<=%s", (resource, time.time()))
+            count = db.execute("SELECT count(*) AS n FROM resource_leases WHERE resource=%s", (resource,)).fetchone()[
+                "n"
+            ]
+            if count >= capacity:
+                return False
+            db.execute("INSERT INTO resource_leases VALUES(%s,%s,%s)", (resource, owner, time.time() + ttl))
+            return True
+
+    def release_resource(self, resource: str, owner: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM resource_leases WHERE resource=%s AND owner=%s", (resource, owner))
+
+    def pace_request(self, host: str, interval: float) -> float:
+        now = time.time()
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO request_pacing VALUES(%s,%s) ON CONFLICT(host) DO UPDATE SET next_at=GREATEST(request_pacing.next_at,%s)+%s RETURNING next_at",
+                (host, now + interval, now, interval),
+            ).fetchone()
+        return max(0, row["next_at"] - interval - now)
 
     @staticmethod
     def _run(row: dict[str, Any]) -> dict[str, Any]:
@@ -392,9 +438,11 @@ class Store:
 
     def mark_dispatched(self, call_id: str) -> None:
         with self.connect() as db:
+            row = db.execute("SELECT request_ref FROM calls WHERE id=%s", (call_id,)).fetchone()
+            reservation = self.get(row["request_ref"]).get("token_reservation", 0)
             db.execute(
                 "UPDATE calls SET usage=%s WHERE id=%s AND status='started'",
-                (canonical({"physical_requests": 1, "usage_unknown": True}), call_id),
+                (canonical({"physical_requests": 1, "usage_unknown": True, "estimated_tokens": reservation}), call_id),
             )
 
     def cancel_call(self, call_id: str, usage: dict, *, sent: bool = True) -> None:
@@ -414,6 +462,7 @@ class Store:
             "input_tokens": 0,
             "output_tokens": 0,
             "total_tokens": 0,
+            "estimated_tokens": 0,
             "indeterminate_calls": 0,
         }
         for row in rows:

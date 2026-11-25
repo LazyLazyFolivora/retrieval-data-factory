@@ -10,6 +10,7 @@ from psycopg_pool import PoolTimeout
 from .contracts import uid
 from .engine import Engine
 from .model import BudgetExceeded, Gateway
+from .production import Production
 from .settings import Settings, load_settings
 from .sources.registry import Registry
 from .store import LeaseLost, Store
@@ -43,6 +44,7 @@ class Worker:
             owner = uid("lease_")
             try:
                 self.store.recover_expired()
+                Production(self.store, self.settings).tick()
                 run = self.store.claim(owner)
             except (OperationalError, PoolTimeout):
                 logger.warning("Database temporarily unavailable; worker will reconnect")
@@ -60,7 +62,11 @@ class Worker:
                 Registry(self.settings, self.store, self.client, owner),
                 owner,
             )
-            processing = asyncio.create_task(engine.process(run["id"]))
+            processing = asyncio.create_task(
+                Production(self.store, self.settings).select_scopes(run["id"], engine.gateway, engine.registry, owner)
+                if run["phase"] == "select_scopes"
+                else engine.process(run["id"])
+            )
             lease_lost = asyncio.Event()
             heartbeat = asyncio.create_task(self.heartbeat(run["id"], owner, processing, lease_lost))
             try:
@@ -100,3 +106,21 @@ class Worker:
 
     async def stop(self) -> None:
         self.stopping.set()
+
+
+class WorkerPool:
+    def __init__(self, settings: Settings, store: Store, client: httpx.AsyncClient, reload_config: bool = False):
+        self.workers = [Worker(settings, store, client, reload_config) for _ in range(settings.worker_concurrency)]
+
+    async def serve(self) -> None:
+        tasks = [asyncio.create_task(worker.serve()) for worker in self.workers]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        for worker in self.workers:
+            await worker.stop()

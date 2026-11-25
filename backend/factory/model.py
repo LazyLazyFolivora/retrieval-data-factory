@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from .contracts import RunRequest
+from .contracts import RunRequest, uid
 from .settings import ModelSettings
 from .store import LeaseLost, Store, canonical, digest
 
@@ -30,6 +31,20 @@ class Gateway:
         self._lock = asyncio.Lock()
         self._counts: dict[str, tuple[int, str]] = {}
 
+    @asynccontextmanager
+    async def capacity(self, run_id: str):
+        resource = "model:" + digest(self.config.base_url.rstrip("/"))
+        owner = uid("request_")
+        while not self.store.acquire_resource(
+            resource, owner, self.config.max_concurrent_requests, self.config.timeout + 60
+        ):
+            self.check_budget(run_id, next_model=True)
+            await asyncio.sleep(0.2)
+        try:
+            yield
+        finally:
+            self.store.release_resource(resource, owner)
+
     def check_budget(self, run_id: str, *, next_model: bool = False, next_tool: bool = False) -> None:
         if self.owner:
             self.store.assert_lease(run_id, self.owner)
@@ -40,7 +55,7 @@ class Gateway:
             raise BudgetExceeded("Model call budget reached")
         if next_tool and usage["tool_calls"] >= request.budget.max_tool_calls:
             raise BudgetExceeded("Tool call budget reached")
-        if usage["total_tokens"] >= request.budget.max_total_tokens:
+        if usage["total_tokens"] + usage["estimated_tokens"] >= request.budget.max_total_tokens:
             raise BudgetExceeded("Total token budget reached")
         if run["stats"].get("active_seconds", 0) >= request.budget.max_seconds:
             raise BudgetExceeded("Active research time budget reached")
@@ -109,7 +124,7 @@ class Gateway:
             if previous["status"] == "succeeded":
                 return schema.model_validate(self.store.get(previous["response_ref"])["parsed"])
             raise ModelFailure("Previous model call was " + previous["status"] + "; a new explicit attempt is required")
-        async with self._lock:
+        async with self._lock, self.capacity(run_id):
             self.check_budget(run_id, next_model=True)
             budget = min(output_tokens or self.config.output_tokens, self.config.output_tokens)
             tokens, counter = await self.count(request_messages)
@@ -127,6 +142,7 @@ class Gateway:
                 "context_id": context_id,
                 "model": self.config.model,
                 "max_tokens": budget,
+                "token_reservation": tokens + budget,
                 "schema_ref": self.store.put(schema_json),
                 "extra_body": self.config.extra_body,
             }
@@ -144,7 +160,7 @@ class Gateway:
                 role,
             )
             started = time.monotonic()
-            usage: dict[str, Any] = {"physical_requests": 1, "usage_unknown": True}
+            usage: dict[str, Any] = {"physical_requests": 1, "usage_unknown": True, "estimated_tokens": tokens + budget}
             content = ""
             try:
                 body = {
@@ -156,10 +172,13 @@ class Gateway:
                     **self.config.extra_body,
                 }
                 self.store.mark_dispatched(call_id)
-                response = await self.client.post(
-                    self.config.base_url.rstrip("/") + "/chat/completions",
-                    json=body,
-                    headers=self.headers(),
+                response = await asyncio.wait_for(
+                    self.client.post(
+                        self.config.base_url.rstrip("/") + "/chat/completions",
+                        json=body,
+                        headers=self.headers(),
+                        timeout=self.config.timeout,
+                    ),
                     timeout=self.config.timeout,
                 )
                 response.raise_for_status()
@@ -184,6 +203,8 @@ class Gateway:
                     "physical_requests": 1,
                     "elapsed_seconds": time.monotonic() - started,
                     "finish_reason": choice.get("finish_reason"),
+                    "usage_unknown": not bool(source_usage.get("total_tokens")),
+                    "estimated_tokens": 0 if source_usage.get("total_tokens") else tokens + budget,
                 }
                 if choice.get("finish_reason") == "length":
                     raise ModelFailure("Model output was truncated; partial JSON is not accepted")
@@ -222,7 +243,11 @@ class Gateway:
                         detail += ": " + str(exc.response.json().get("error", {}).get("message", ""))[:1000]
                     except ValueError:
                         pass
-                status = "indeterminate" if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)) else "failed"
+                status = (
+                    "indeterminate"
+                    if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError))
+                    else "failed"
+                )
                 self.store.finish_call(
                     call_id,
                     status,

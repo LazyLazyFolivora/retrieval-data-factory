@@ -90,3 +90,32 @@ test('integrative export filter is sent to the backend',async({page})=>{
   await page.getByRole('button',{name:'生成导出包',exact:false}).click()
   expect((await pending).postDataJSON().integrative_only).toBe(true)
 })
+
+test('continuous production selects visible sources and sends autonomous parallel configuration',async({page})=>{
+  let created=false, status='running'
+  const production={id:'production_fixture',config:{domain:'Biomedical research',concurrency:2,daily_token_budget:5000000},counts:{integrative:0,active_scopes:0,productive_scopes:0,finished_scopes:0,pending_scopes:0},usage:{today_tokens:0,reserved_tokens:0,total_tokens:0,model_calls:0,tool_calls:0},jobs:[],created:run.created,worker_slots:3,model_concurrency:2}
+  await page.route('**/api/sources',route=>route.fulfill({json:[{source_id:'pubmed',label:'PubMed',enabled:true,configured:true}]}))
+  await page.route('**/api/productions**',async route=>{
+    if(route.request().method()==='POST'){
+      if(route.request().url().endsWith('/pause'))status='paused'
+      else if(route.request().url().endsWith('/resume'))status='running'
+      else created=true
+      await route.fulfill({json:{...production,status}})
+    }else await route.fulfill({json:created?[{...production,status}]:[]})
+  })
+  await page.goto('/productions')
+  await expect(page.getByLabel('PubMed',{exact:true})).toBeChecked()
+  await expect(page.locator('.source-check')).toBeVisible()
+  const pending=page.waitForRequest(r=>r.url().endsWith('/api/productions')&&r.method()==='POST')
+  await page.getByRole('button',{name:'启动持续生产',exact:false}).click()
+  const body=(await pending).postDataJSON()
+  expect(body.concurrency).toBe(2)
+  expect(body.max_scopes).toBe(0)
+  expect(body.source_ids).toEqual(['pubmed'])
+  expect(body.domain).toContain('Biomedical')
+  await expect(page.getByLabel('生产计划',{exact:true})).toHaveValue('production_fixture')
+  await page.getByRole('button',{name:'暂停生产',exact:true}).click()
+  await expect(page.getByRole('button',{name:'恢复生产',exact:true})).toBeVisible()
+  await page.getByRole('button',{name:'恢复生产',exact:true}).click()
+  await expect(page.getByRole('button',{name:'暂停生产',exact:true})).toBeVisible()
+})

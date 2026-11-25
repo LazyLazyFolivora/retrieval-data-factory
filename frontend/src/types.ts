@@ -5,6 +5,18 @@ export interface Budget {
   max_seconds: number
   max_candidates: number
 }
+export interface ProductionRequest {
+  domain:string; source_ids:string[]; concurrency:number; scope_batch_size:number
+  target_per_scope:number; daily_token_budget:number; max_scopes:number
+  consecutive_empty_limit:number; translate:boolean; budget:Budget
+}
+export interface Production {
+  id:string; config:ProductionRequest; status:string; error:string|null
+  created:string; updated:string; model_concurrency:number; worker_slots:number
+  counts:{dispatched_scopes:number;active_scopes:number;finished_scopes:number;productive_scopes:number;integrative:number;core:number;auxiliary:number;pending_scopes:number;last_hour_integrative:number}
+  usage:{total_tokens:number;today_tokens:number;today_estimated_tokens:number;reserved_tokens:number;budget_day:string;model_calls:number;tool_calls:number}
+  jobs:{run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{integrative:number;core:number;auxiliary:number}|null}[]
+}
 export interface RunRequest {
   research_scope: string
   target_count: number

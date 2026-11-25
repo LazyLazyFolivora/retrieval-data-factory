@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { ArrowUpRight, BookOpen, Database, Layers3, Search, Workflow } from 'lucide-vue-next'
+import { ArrowUpRight, BookOpen, Database, Layers3, Search, Workflow, Repeat2 } from 'lucide-vue-next'
 import { api } from './api'
 import { useNotifications } from './store'
 const route = useRoute()
 const notice = useNotifications()
 const connected = ref(false)
 onMounted(async () => { try { await api('/health'); connected.value = true } catch { connected.value = false } })
-const nav = [ { path: '/', label: '研究任务', icon: Workflow }, { path: '/samples', label: '样本资料库', icon: BookOpen }, { path: '/datasets', label: '数据集导出', icon: Layers3 }, { path: '/sources', label: '来源与设置', icon: Database } ]
+const nav = [ { path: '/productions', label: '持续生产', icon: Repeat2 }, { path: '/', label: '研究任务', icon: Workflow }, { path: '/samples', label: '样本资料库', icon: BookOpen }, { path: '/datasets', label: '数据集导出', icon: Layers3 }, { path: '/sources', label: '来源与设置', icon: Database } ]
 </script>
 
 <template>

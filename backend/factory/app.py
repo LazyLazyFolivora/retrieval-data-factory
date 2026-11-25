@@ -11,12 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .contracts import Action, Budget, ExportRequest, RunRequest, uid
+from .contracts import Action, Budget, ExportRequest, ProductionRequest, RunRequest, uid
 from .exporter import export_dataset
+from .production import Production
 from .settings import Settings, load_settings, save_settings
 from .store import Store, canonical
 from .synthesis import count_integrative, is_integrative
-from .worker import Worker
+from .worker import WorkerPool
 
 
 class ResumeRequest(BaseModel):
@@ -34,15 +35,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"User-Agent": "RetrievalDataFactory/0.1"},
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
         ) as client:
-            worker = Worker(initial, store, client)
+            pool = WorkerPool(initial, store, client)
+            worker = pool.workers[0]
             app.state.settings, app.state.store, app.state.worker = initial, store, worker
+            app.state.worker_pool = pool
             app.state.source_health = {}
-            task = asyncio.create_task(worker.serve()) if initial.embedded_worker else None
+            task = asyncio.create_task(pool.serve()) if initial.embedded_worker else None
             app.state.worker_task = task
             try:
                 yield
             finally:
-                await worker.stop()
+                await pool.stop()
                 if task:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
@@ -158,23 +161,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/settings")
     async def settings_update(value: Settings):
+        if any(p["status"] in {"running", "waiting_budget"} for p in Production(store(), app.state.settings).rows()):
+            raise HTTPException(409, "Pause continuous productions before changing configuration")
         if any(r["status"] in {"running", "pausing", "queued", "checking"} for r in store().runs()):
             raise HTTPException(409, "Pause active/queued runs before changing source or model configuration")
         if value.workspace_path != store().root:
             raise HTTPException(409, "Changing workspace requires restarting the API/worker")
         if (
             value.embedded_worker != app.state.settings.embedded_worker
+            or value.worker_concurrency != app.state.settings.worker_concurrency
             or value.allowed_origins != app.state.settings.allowed_origins
             or value.database != app.state.settings.database
         ):
             raise HTTPException(409, "Changing worker mode or allowed origins requires a restart")
         save_settings(value)
         app.state.settings = value
-        app.state.worker.settings = value
-        app.state.worker.gateway.config = value.model
-        app.state.worker.registry.settings = value
+        for worker in app.state.worker_pool.workers:
+            worker.settings = value
+            worker.gateway.config = value.model
+            worker.registry.settings = value
         app.state.source_health = {}
         return {"saved": True}
+
+    def production() -> Production:
+        return Production(store(), app.state.settings)
+
+    @app.get("/api/productions")
+    async def productions():
+        service = production()
+        return [service.detail(row["id"]) for row in service.rows()]
+
+    @app.post("/api/productions", status_code=201)
+    async def create_production(value: ProductionRequest):
+        known = {p["source_id"] for p in app.state.worker.registry.catalog()}
+        if not set(value.source_ids) <= known or not app.state.worker.registry.candidates(value.source_ids):
+            raise HTTPException(422, "Select configured sources")
+        try:
+            return production().create(value)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/productions/{production_id}")
+    async def production_detail(production_id: str):
+        try:
+            return production().detail(production_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Production not found") from exc
+
+    @app.post("/api/productions/{production_id}/{action}")
+    async def production_control(production_id: str, action: str):
+        try:
+            if action == "export":
+                production().detail(production_id)
+                ids = production().run_ids(production_id)
+                if not ids:
+                    raise ValueError("No research runs yet")
+                config = ProductionRequest.model_validate(production().detail(production_id)["config"])
+                return await asyncio.to_thread(
+                    export_dataset,
+                    store(),
+                    ExportRequest(
+                        run_ids=ids,
+                        collections=["core"],
+                        languages=["en", "zh"] if config.translate else ["en"],
+                        integrative_only=True,
+                        include_evidence=False,
+                    ),
+                )
+            return production().control(production_id, action)
+        except KeyError as exc:
+            raise HTTPException(404, "Production not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/runs", status_code=201)
     async def create_run(value: RunRequest):

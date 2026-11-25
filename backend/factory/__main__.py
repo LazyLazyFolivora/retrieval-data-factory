@@ -13,7 +13,7 @@ from .app import create_app
 from .contracts import RunRequest
 from .settings import load_settings
 from .store import Store
-from .worker import Worker
+from .worker import WorkerPool
 
 
 async def worker_main() -> None:
@@ -21,7 +21,7 @@ async def worker_main() -> None:
     async with httpx.AsyncClient(trust_env=False, headers={"User-Agent": "RetrievalDataFactory/0.1"}) as client:
         store = Store(settings.workspace_path, settings.database)
         try:
-            await Worker(settings, store, client, reload_config=True).serve()
+            await WorkerPool(settings, store, client, reload_config=True).serve()
         finally:
             store.close()
 

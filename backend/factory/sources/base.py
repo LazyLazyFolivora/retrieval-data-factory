@@ -95,7 +95,9 @@ class Transport:
         started = time.monotonic()
         sent = False
         try:
-            await asyncio.sleep(0.35 if "ncbi.nlm.nih.gov" in url else 0)
+            host = (urlparse(url).hostname or "").lower()
+            interval = 0.4 if host == "ncbi.nlm.nih.gov" or host.endswith(".ncbi.nlm.nih.gov") else 0.1
+            await asyncio.sleep(self.store.pace_request(host, interval))
             if self.guard:
                 self.guard()
             sent = True
