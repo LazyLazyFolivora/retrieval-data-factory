@@ -7,9 +7,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .contracts import Budget, ProductionRequest, RunRequest, ScopeBatch, uid, utcnow
-from .model import Gateway
+from .model import Gateway, ModelFailure
 from .settings import Settings
 from .store import LeaseLost, Store, canonical, digest
+from .strategies import catalog as strategy_catalog
 from .synthesis import is_integrative
 
 ACTIVE = {"queued", "running", "pausing", "paused"}
@@ -18,6 +19,19 @@ PLANNER_BUDGET = Budget(max_model_calls=4, max_tool_calls=2, max_total_tokens=10
 
 def scope_fingerprint(scope: str) -> str:
     return digest(" ".join(unicodedata.normalize("NFKC", scope).casefold().split()))
+
+
+def fair_scopes(scopes: list[dict], counts: dict[str, int], slots: int) -> list[dict]:
+    """Prefer underrepresented strategies among ready scopes; preserve age on ties."""
+    counts = dict(counts)
+    pending, chosen = list(scopes), []
+    while pending and len(chosen) < max(0, slots):
+        index = min(range(len(pending)), key=lambda i: counts.get(json.loads(pending[i]["payload"]).get("strategy_id") or "general", 0))
+        scope = pending.pop(index)
+        strategy = json.loads(scope["payload"]).get("strategy_id") or "general"
+        counts[strategy] = counts.get(strategy, 0) + 1
+        chosen.append(scope)
+    return chosen
 
 
 class Production:
@@ -46,10 +60,25 @@ class Production:
         with self.store.connect() as db:
             return list(
                 db.execute(
-                    "SELECT j.*,r.status,r.research_scope,r.error,r.created,r.updated FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s ORDER BY r.created DESC LIMIT %s",
+                    "SELECT j.*,r.status,r.research_scope,r.error,r.created,r.updated,COALESCE(r.request::jsonb->>'orchestration_mode','general') AS strategy_id FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s ORDER BY r.created DESC LIMIT %s",
                     (key, limit),
                 )
             )
+
+    def strategy_coverage(self, key: str) -> list[dict]:
+        with self.store.connect() as db:
+            return list(db.execute(
+                """SELECT COALESCE(r.request::jsonb->>'orchestration_mode','general') AS strategy_id,
+                COUNT(*) AS attempts,
+                COUNT(*) FILTER(WHERE r.status='failed') AS failed,
+                COUNT(*) FILTER(WHERE r.status IN ('queued','running','pausing','paused')) AS active,
+                COALESCE(SUM((j.result::jsonb->>'integrative')::int),0) AS target_samples,
+                COALESCE(SUM(u.tokens),0) AS total_tokens
+                FROM production_jobs j JOIN runs r ON r.id=j.run_id
+                LEFT JOIN LATERAL (SELECT SUM((usage::jsonb->>'total_tokens')::bigint) AS tokens
+                                   FROM calls WHERE run_id=r.id) u ON true
+                WHERE j.production_id=%s AND j.kind='research'
+                GROUP BY COALESCE(r.request::jsonb->>'orchestration_mode','general')""", (key,)))
 
     def accounting(self, db, key: str) -> dict:
         day = utcnow()[:10]
@@ -111,6 +140,7 @@ class Production:
             "jobs": [
                 {**job, "result": json.loads(job["result"]) if job["result"] else None} for job in self.jobs(key, 30)
             ],
+            "strategy_coverage": self.strategy_coverage(key),
             "model_concurrency": self.settings.model.max_concurrent_requests,
             "worker_slots": self.settings.worker_concurrency,
         }
@@ -188,6 +218,7 @@ class Production:
             target_count=config.target_per_scope,
             source_ids=config.source_ids,
             translate=config.translate,
+            orchestration_mode=payload.get("strategy_id") or "general",
             budget=PLANNER_BUDGET if planner else config.budget,
         )
         run = self.store.create_run(
@@ -276,9 +307,15 @@ class Production:
                 pending = list(
                     db.execute(
                         "SELECT s.* FROM production_scopes s WHERE production_id=%s AND NOT EXISTS(SELECT 1 FROM production_jobs j WHERE j.scope_id=s.id) ORDER BY created,id LIMIT %s",
-                        (key, max(0, slots)),
+                        (key, 128 if config.allowed_strategies and slots > 0 else max(0, slots)),
                     )
                 )
+                if config.allowed_strategies:
+                    coverage = list(db.execute(
+                        """SELECT COALESCE(r.request::jsonb->>'orchestration_mode','general') AS strategy_id,COUNT(*) AS n
+                        FROM production_jobs j JOIN runs r ON r.id=j.run_id
+                        WHERE j.production_id=%s AND j.kind='research' GROUP BY 1""", (key,)))
+                    pending = fair_scopes(pending, {row["strategy_id"]: row["n"] for row in coverage}, slots)
                 waiting = False
                 reserve = config.budget.max_total_tokens + self.settings.model.context_window
                 for scope in pending:
@@ -326,6 +363,10 @@ class Production:
                 )
             )
             questions = list(db.execute("SELECT question FROM samples ORDER BY created DESC LIMIT 40"))
+        options = [s for s in strategy_catalog(registry.candidates(config.source_ids))
+                   if s["available"] and s["strategy_id"] in config.allowed_strategies]
+        if config.allowed_strategies and not options:
+            raise ModelFailure("No allowed strategy has its required capabilities available")
         count = config.scope_batch_size
         if config.max_scopes:
             with self.store.connect() as db:
@@ -346,9 +387,12 @@ class Production:
                 "content": canonical(
                     {
                         "domain": config.domain,
+                        "strategy_options": options,
+                        "strategy_instruction": "When strategy_options is nonempty, choose a listed strategy_id for each scope. Cover underrepresented strategies using previous_scopes and recent_results, but only where the scope fits the strategy. Otherwise leave strategy_id null.",
                         "count": count,
                         "available_sources": registry.candidates(config.source_ids),
                         "field_coverage": fields,
+                        "strategy_coverage": self.strategy_coverage(key),
                         "previous_scopes": [json.loads(r["payload"]) for r in previous],
                         "recent_questions": questions,
                         "recent_results": [
@@ -366,6 +410,12 @@ class Production:
         batch = await gateway.ask(
             run_id, run_id + ":topics", "scope_selection", "batch", ScopeBatch, messages, output_tokens=4000
         )
+        available_ids = {s["strategy_id"] for s in options}
+        if config.allowed_strategies and any(item.strategy_id not in available_ids for item in batch.scopes):
+            raise ModelFailure("Scope selection did not select an available allowed strategy")
+        if not config.allowed_strategies:
+            for item in batch.scopes:
+                item.strategy_id = None
         self.store.assert_lease(run_id, owner)
         with self.store.connect() as db:
             # Same lock order as pause/admission. Fence the final write against stale workers.

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -16,6 +16,8 @@ from .exporter import export_dataset
 from .production import Production
 from .settings import Settings, load_settings, save_settings
 from .store import Store, canonical
+from .strategies import STRATEGIES
+from .strategies import catalog as strategy_catalog
 from .synthesis import count_integrative, is_integrative
 from .worker import WorkerPool
 
@@ -196,6 +198,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         known = {p["source_id"] for p in app.state.worker.registry.catalog()}
         if not set(value.source_ids) <= known or not app.state.worker.registry.candidates(value.source_ids):
             raise HTTPException(422, "Select configured sources")
+        available = {s["strategy_id"] for s in strategy_catalog(app.state.worker.registry.candidates(value.source_ids)) if s["available"]}
+        if not set(value.allowed_strategies) <= available:
+            raise HTTPException(422, "An allowed strategy requires capabilities missing from selected sources")
         try:
             return production().create(value)
         except ValueError as exc:
@@ -234,6 +239,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.get("/api/strategies")
+    async def strategies(source_ids: Annotated[list[str] | None, Query()] = None):
+        return strategy_catalog(app.state.worker.registry.candidates(source_ids))
+
     @app.post("/api/runs", status_code=201)
     async def create_run(value: RunRequest):
         known = {p["source_id"] for p in app.state.worker.registry.catalog()}
@@ -241,6 +250,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "Run selected an unknown source")
         if not app.state.worker.registry.candidates(value.source_ids):
             raise HTTPException(422, "No configured source selected")
+        if value.orchestration_mode in STRATEGIES:
+            options = strategy_catalog(app.state.worker.registry.candidates(value.source_ids))
+            if not any(s["strategy_id"] == value.orchestration_mode and s["available"] for s in options):
+                raise HTTPException(422, "Selected strategy requires an available graph capability")
         return store().create_run(value)
 
     @app.get("/api/runs")

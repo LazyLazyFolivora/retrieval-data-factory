@@ -27,6 +27,10 @@ class Budget(Contract):
     max_candidates: int = Field(default=6, ge=1, le=200)
 
 
+StrategyName = Literal["relation_discovery", "bridge_investigation", "comparative_investigation", "evidence_applicability"]
+OrchestrationMode = Literal["general", "identity_evidence", "auto", "relation_discovery", "bridge_investigation", "comparative_investigation", "evidence_applicability"]
+
+
 class RunRequest(Contract):
     research_scope: str = Field(min_length=3, max_length=10000)
     target_count: int = Field(default=3, ge=1, le=10000)
@@ -37,12 +41,12 @@ class RunRequest(Contract):
     allow_delegation: bool = False
     research_mode: Literal["integrative", "open"] = "integrative"
     composition_mode: Literal["direct", "evidence_graph", "attribution_first"] = "direct"
-    orchestration_mode: Literal["general", "identity_evidence"] = "general"
+    orchestration_mode: OrchestrationMode = "general"
 
     @model_validator(mode="after")
     def composition_requires_integration(self) -> RunRequest:
         if self.orchestration_mode != "general" and (self.research_mode != "integrative" or self.composition_mode != "direct"):
-            raise ValueError("Identity evidence orchestration requires integrative research and direct composition")
+            raise ValueError("Strategy orchestration requires integrative research and direct composition")
         if self.composition_mode != "direct" and self.research_mode != "integrative":
             raise ValueError("Structured composition requires integrative research mode")
         return self
@@ -62,6 +66,7 @@ class ProductionRequest(Contract):
     max_scopes: int = Field(default=0, ge=0, le=1000000)
     consecutive_empty_limit: int = Field(default=8, ge=2, le=100)
     translate: bool = True
+    allowed_strategies: list[StrategyName] = Field(default_factory=list, max_length=4)
     budget: Budget = Field(
         default_factory=lambda: Budget(
             max_model_calls=48, max_tool_calls=70, max_total_tokens=800000, max_seconds=2400, max_candidates=3
@@ -73,6 +78,7 @@ class ProposedScope(Contract):
     research_scope: str = Field(min_length=15, max_length=1500)
     field: str = Field(min_length=3, max_length=120)
     rationale: str = Field(min_length=10, max_length=1000)
+    strategy_id: StrategyName | None = None
 
 
 class ScopeBatch(Contract):
@@ -167,7 +173,7 @@ class EvidenceQuestion(Contract):
     task_type: Literal["chain", "filter", "comparison", "branch_merge", "evidence_synthesis", "temporal"]
     requirements: list[Requirement] = Field(min_length=1, max_length=12)
     construction_note: str = Field(default="", max_length=2000)
-    aspects: list[ResearchAspect] = Field(default_factory=list, max_length=4)
+    aspects: list[ResearchAspect] = Field(default_factory=list, max_length=6)
     integration_goal: str = Field(default="", max_length=1500)
 
     @field_validator("requirements")
@@ -180,7 +186,7 @@ class EvidenceQuestion(Contract):
 
 class SynthesisQuestion(EvidenceQuestion):
     # Honest simpler candidates may be retained, but do not meet integration targets.
-    aspects: list[ResearchAspect] = Field(min_length=1, max_length=4)
+    aspects: list[ResearchAspect] = Field(min_length=1, max_length=6)
     integration_goal: str = Field(min_length=10, max_length=1500)
 
 

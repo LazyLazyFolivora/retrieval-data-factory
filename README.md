@@ -4,6 +4,8 @@
 
 这是独立项目。当前交付为数据生成系统，不包含选择器训练或完整研报产品。
 
+现支持通用模式及关联发现、多跳连接、多实体比较、证据适用边界四种编排策略；持续生产可选择允许的策略。详见[开发方案](docs/multi-strategy-generation-development.md)和[真实验收记录](docs/multi-strategy-generation-acceptance.md)。目前已产出跨来源样本，但自动批次达标率仍需改善，不能将所有 core 样本视为综合训练题。
+
 ## 环境与启动
 
 - Python **3.10**；已在 3.10.8 实测。

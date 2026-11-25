@@ -96,8 +96,13 @@ class ContextManager:
             run_id, session_id, "context_summary", str(old[-1]["id"]), ResearchMemory, summary_input, output_tokens=3500
         )
         known_steps = {s["local_id"] for s in self.store.steps(run_id, session_id)}
-        if any(not fact.observation_ids or not set(fact.observation_ids) <= known_steps for fact in memory.known_facts):
-            raise ModelFailure("Summary facts require citations to observations within their session")
+        invalid = [fact for fact in memory.known_facts if not fact.observation_ids or not set(fact.observation_ids) <= known_steps]
+        if invalid:
+            if request.orchestration_mode in {"general", "identity_evidence"}:
+                raise ModelFailure("Summary facts require citations to observations within their session")
+            memory.known_facts = [fact for fact in memory.known_facts if fact not in invalid]
+            self.store.event(run_id, "context.invalid_facts_omitted", {"count": len(invalid), "session_id": session_id}, "context")
+            memory.unresolved = ["Some summary facts had invalid citations and were omitted; consult original observations via context tools.", *memory.unresolved[:7]]
         key = self.store.put(memory.model_dump())
         until = old[-1]["id"]
         cursor.setdefault("memories", {})[session_id] = {"ref": key, "until": until}

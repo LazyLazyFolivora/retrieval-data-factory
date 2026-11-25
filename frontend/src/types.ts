@@ -1,3 +1,6 @@
+export type StrategyName = 'relation_discovery' | 'bridge_investigation' | 'comparative_investigation' | 'evidence_applicability'
+export type OrchestrationMode = 'general' | 'identity_evidence' | 'auto' | StrategyName
+export interface Strategy { strategy_id:StrategyName; label:string; purpose:string; structure:string; available:boolean; graph_operations:string[] }
 export interface Budget {
   max_model_calls: number
   max_tool_calls: number
@@ -6,6 +9,7 @@ export interface Budget {
   max_candidates: number
 }
 export interface ProductionRequest {
+  allowed_strategies?:StrategyName[]
   domain:string; source_ids:string[]; concurrency:number; scope_batch_size:number
   target_per_scope:number; daily_token_budget:number; max_scopes:number
   consecutive_empty_limit:number; translate:boolean; budget:Budget
@@ -15,7 +19,8 @@ export interface Production {
   created:string; updated:string; model_concurrency:number; worker_slots:number
   counts:{dispatched_scopes:number;active_scopes:number;finished_scopes:number;productive_scopes:number;integrative:number;core:number;auxiliary:number;pending_scopes:number;last_hour_integrative:number}
   usage:{total_tokens:number;today_tokens:number;today_estimated_tokens:number;reserved_tokens:number;budget_day:string;model_calls:number;tool_calls:number}
-  jobs:{run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{integrative:number;core:number;auxiliary:number}|null}[]
+  strategy_coverage?:{strategy_id:string;attempts:number;failed:number;active:number;target_samples:number;total_tokens:number}[]
+  jobs:{strategy_id?:string;run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{integrative:number;core:number;auxiliary:number}|null}[]
 }
 export interface RunRequest {
   research_scope: string
@@ -26,10 +31,10 @@ export interface RunRequest {
   translate: boolean
   allow_delegation: boolean
   research_mode: 'integrative' | 'open'
-  orchestration_mode?: 'general' | 'identity_evidence'
+  orchestration_mode?: OrchestrationMode
 }
-export interface ResearchAspect { aspect_id:string; label:string; inquiry:string; role?:string; depends_on?:string[] }
-export interface ResearchAgenda { focus:string; integration_goal:string; aspects:ResearchAspect[] }
+export interface ResearchAspect { aspect_id:string; label:string; inquiry:string; role?:string; depends_on?:string[]; entities?:string[]; candidate_capabilities?:string[] }
+export interface ResearchAgenda { strategy_id?:StrategyName; strategy_reason?:string; focus:string; integration_goal:string; aspects:ResearchAspect[] }
 export interface Integration {
   eligible:boolean
   independent_aspects:number
@@ -104,7 +109,7 @@ export interface Context {
   messages?: { role: string; content: unknown }[]
 }
 export interface Validation {
-  orchestration?: {mode:string; eligible:boolean; identity_necessity_explanation?:string; issues:string[]; needs:(ResearchAspect & {contributions:{requirement_id:string;step_id:string;source_id:string;description:string}[]})[]}
+  orchestration?: {mode:string; eligible:boolean; identity_necessity_explanation?:string; issues:string[]; explanation?:string; contributions?:{step_id:string;source_id:string;capability_id:string}[]; needs?:(ResearchAspect & {contributions:{requirement_id:string;step_id:string;source_id:string;description:string}[]})[]}
   integration?:Integration
   planning_eligible: boolean
   sufficiency: boolean

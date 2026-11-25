@@ -41,6 +41,18 @@ from .orchestration import (
 from .sources.base import SourceError
 from .sources.registry import Registry
 from .store import Store, canonical, digest
+from .strategies import (
+    STRATEGIES,
+    InvestigationBrief,
+    InvestigationDecision,
+    StrategyAudit,
+    StrategyQuestion,
+    assess_strategy,
+    extend_brief,
+    next_need,
+)
+from .strategies import catalog as strategy_catalog
+from .strategies import instructions as strategy_instructions
 from .synthesis import (
     assess_integration,
     citation_options,
@@ -98,6 +110,15 @@ class Engine:
         rows = self.store.samples(run_id, "core")
         return count_integrative(self.store, rows) if self.request(run_id).research_mode == "integrative" else len(rows)
 
+    def strategy(self, run_id: str) -> str | None:
+        mode = self.request(run_id).orchestration_mode
+        if mode in STRATEGIES:
+            return mode
+        if mode == "auto":
+            ref = self.cursor(run_id).get("research_brief_ref")
+            return self.store.get(ref)["strategy_id"] if ref else "auto"
+        return None
+
     async def prepare_agenda(self, run_id: str) -> dict[str, Any]:
         cursor = self.cursor(run_id)
         if not cursor.get("research_brief_ref"):
@@ -117,6 +138,13 @@ class Engine:
                     ),
                 },
             ]
+            strategy = self.strategy(run_id)
+            if strategy:
+                options = strategy_catalog(self.catalog(run_id))
+                if strategy != "auto" and not any(o["strategy_id"] == strategy and o["available"] for o in options):
+                    raise ModelFailure("Selected strategy requires unavailable graph capabilities")
+                messages[0]["content"] += "\n" + strategy_instructions(strategy, "design")
+                messages.append({"role": "user", "content": canonical({"requested_strategy": strategy, "available_strategies": [o for o in options if o["available"]]})})
             linked = self.request(run_id).orchestration_mode == "identity_evidence"
             if linked:
                 messages[0]["content"] += "\n" + IDENTITY_INSTRUCTIONS
@@ -125,14 +153,19 @@ class Engine:
                 self.session(run_id),
                 "research_design",
                 str(cursor.get("candidate", 0)),
-                IdentityBrief if linked else ResearchBrief,
+                InvestigationBrief if strategy else IdentityBrief if linked else ResearchBrief,
                 messages,
             )
+            if strategy:
+                if strategy != "auto" and brief.strategy_id != strategy:
+                    raise ModelFailure("Research agenda changed the explicitly selected strategy")
+                if not any(o["strategy_id"] == brief.strategy_id and o["available"] for o in options):
+                    raise ModelFailure("Research agenda selected an unavailable strategy")
             self.change(
                 run_id,
                 "research",
                 research_brief_ref=self.store.put(brief.model_dump()),
-                aspect_index=0,
+                aspect_index=next_need(brief.model_dump(), []) if strategy else 0,
                 aspect_decisions=0,
                 aspect_findings=[],
                 aspect_start=len(self.store.steps(run_id, self.session(run_id))),
@@ -159,7 +192,7 @@ class Engine:
             "status": "evidence_collected" if valid else "gap",
         }
         findings = [*cursor.get("aspect_findings", []), finding]
-        next_index = cursor["aspect_index"] + 1
+        next_index = next_need(brief, findings) if self.strategy(run_id) else cursor["aspect_index"] + 1
         self.change(
             run_id,
             "compose" if next_index == len(brief["aspects"]) else "research",
@@ -215,7 +248,13 @@ class Engine:
             graph.add_node(name, node)
             graph.add_conditional_edges(name, self.route, {**{k: k for k in nodes}, END: END})
         async with AsyncPostgresSaver.from_conn_string(self.store.checkpoint_conninfo) as saver:
-            await saver.setup()
+            # Concurrent workers may initialize the same checkpoint schema.
+            # A session lock also coordinates separate server processes.
+            await saver.conn.execute("SELECT pg_advisory_lock(hashtextextended(current_schema(),0))")
+            try:
+                await saver.setup()
+            finally:
+                await saver.conn.execute("SELECT pg_advisory_unlock(hashtextextended(current_schema(),0))")
             compiled = graph.compile(checkpointer=saver)
             await compiled.ainvoke(
                 {"run_id": run_id}, {"configurable": {"thread_id": run_id}, "recursion_limit": 200000}
@@ -257,7 +296,10 @@ class Engine:
                     ),
                 )
                 return
+        strategy = self.strategy(run_id)
         system = prompt("research")
+        if strategy:
+            system += "\n" + strategy_instructions(strategy, "research")
         if request.orchestration_mode == "identity_evidence":
             system += "\n" + RESEARCH_INSTRUCTIONS
         messages = await self.context.prepare(run_id, self.session(run_id), system, self.catalog(run_id))
@@ -283,12 +325,23 @@ class Engine:
             }
         )
         iteration = cursor.get("research_iteration", 0)
-        decision = await self.gateway.ask(run_id, self.session(run_id), "research", str(iteration), Decision, messages)
+        decision = await self.gateway.ask(run_id, self.session(run_id), "research", str(iteration), InvestigationDecision if strategy else Decision, messages)
         self.store.add_message(run_id, self.session(run_id), "assistant", decision.model_dump_json())
         self.change(
             run_id, "research", research_iteration=iteration + 1, aspect_decisions=cursor.get("aspect_decisions", 0) + 1
         )
         self.store.event(run_id, "agent.decision", decision.model_dump(), self.session(run_id))
+        if strategy and decision.additional_needs:
+            if cursor.get("agenda_revised"):
+                self.feedback(run_id, "Agenda revision already used; finish the current needs within budget.")
+                return
+            try:
+                agenda = extend_brief(agenda, decision.additional_needs)
+            except ValueError as exc:
+                self.feedback(run_id, "Invalid information need update: " + str(exc))
+                return
+            self.change(run_id, "research", research_brief_ref=self.store.put(agenda), agenda_revised=True)
+            self.store.event(run_id, "research.agenda_revised", agenda)
         if agenda and decision.kind in {"compose", "stop", "complete_aspect"}:
             self.finish_aspect(run_id, decision)
             return
@@ -302,7 +355,7 @@ class Engine:
             newly = {a.step_id for a in decision.actions}
             if not decision.actions or earlier & newly:
                 message = "A plan needs new unique step IDs; prior steps are already recorded."
-                if request.orchestration_mode == "identity_evidence":
+                if request.orchestration_mode == "identity_evidence" or strategy:
                     message += " Existing IDs: " + ", ".join(sorted(earlier)) + ". Reuse their observations by citing evidence_step_ids in complete_aspect when they answer current_aspect. Only propose NEW actions for missing information, with fresh IDs. Do not restart the whole agenda."
                 self.feedback(run_id, message)
                 return
@@ -386,6 +439,9 @@ class Engine:
         structured = integrated and self.request(run_id).composition_mode == "evidence_graph"
         attributed = integrated and self.request(run_id).composition_mode == "attribution_first"
         schema = EvidenceComposition if structured else SynthesisQuestion if integrated else QuestionDraft
+        strategy = self.strategy(run_id)
+        if strategy:
+            schema = StrategyQuestion
         if self.request(run_id).orchestration_mode == "identity_evidence":
             schema = LinkedQuestion
         if cursor.get("research_brief_ref"):
@@ -417,6 +473,8 @@ class Engine:
         )
         if self.request(run_id).orchestration_mode == "identity_evidence":
             messages.append({"role": "user", "content": IDENTITY_INSTRUCTIONS + "\nInformation needs (not evidence):\n" + canonical(self.store.get(cursor["research_brief_ref"]))})
+        if strategy:
+            messages.append({"role": "user", "content": strategy_instructions(strategy, "compose")})
         if cursor.get("research_brief_ref"):
             while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.work_tokens:
                 packet_budget //= 2
@@ -468,7 +526,7 @@ class Engine:
                 if step["local_id"] in selected
                 for unit in evidence_units(step, identities)
             }
-            if not attributed and len(materials) < 3 and len(proposed.aspects) >= 3:
+            if not strategy and not attributed and len(materials) < 3 and len(proposed.aspects) >= 3:
                 response = await self.gateway.ask(
                     run_id,
                     session,
@@ -504,6 +562,9 @@ class Engine:
                         "Every selected step must be a visible content-bearing discovery; unavailable steps: "
                         + ", ".join(sorted(hidden))
                     )
+            if strategy:
+                self.change(run_id, "compose", blueprint_ref=self.store.put(proposed.blueprint.model_dump()))
+                proposed = SynthesisQuestion.model_validate(proposed.model_dump(exclude={"blueprint"}))
             draft = compile_evidence_plan(proposed, steps) if integrated else proposed
         except ValueError as exc:
             self.store.artifact(run_id, "draft.invalid_evidence", {"draft": proposed.model_dump(), "error": str(exc)})
@@ -635,8 +696,9 @@ class Engine:
         steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.replay_session(run_id))}.values())
         quotes = citation_options(steps)
         linked = self.request(run_id).orchestration_mode == "identity_evidence"
+        strategy = self.strategy(run_id)
         messages = [
-            {"role": "system", "content": prompt("audit") + ("\n" + AUDIT_INSTRUCTIONS if linked else "")},
+            {"role": "system", "content": prompt("audit") + ("\n" + strategy_instructions(strategy, "audit") if strategy else "\n" + AUDIT_INSTRUCTIONS if linked else "")},
             {
                 "role": "user",
                 "content": canonical(
@@ -668,15 +730,20 @@ class Engine:
             self.replay_session(run_id),
             "trajectory_audit",
             "audit",
-            IdentityAudit if linked else TrajectoryAudit,
+            StrategyAudit if strategy else IdentityAudit if linked else TrajectoryAudit,
             messages,
             output_tokens=5000,
         )
         audit = resolve_citations(audit, quotes)
         validation = assess(draft, steps, audit)
-        validation["integration"] = assess_integration(draft, steps, audit, validation)
+        validation["integration"] = assess_integration(draft, steps, audit, validation, minimum_aspects=2 if strategy else 3)
         if self.request(run_id).orchestration_mode == "identity_evidence":
             report = contribution_report(self.store.get(cursor["research_brief_ref"]), draft, steps, validation)
+            validation["orchestration"] = report
+            validation["integration"]["eligible"] = report["eligible"]
+            validation["integration"]["issues"].extend(report["issues"])
+        if strategy:
+            report = assess_strategy(self.store.get(cursor["research_brief_ref"]), steps, validation)
             validation["orchestration"] = report
             validation["integration"]["eligible"] = report["eligible"]
             validation["integration"]["issues"].extend(report["issues"])
@@ -927,6 +994,16 @@ class Engine:
                 "investigation_needs": self.store.get(cursor["research_brief_ref"])["aspects"],
                 "note": "Construction dependencies are not verified optimal solution dependencies.",
             }
+        if self.strategy(run_id):
+            sample["construction"]["orchestration_mode"] = self.strategy(run_id)
+            sample["construction"]["strategy_version"] = STRATEGIES[self.strategy(run_id)].version
+            sample["semantic_task"] = {
+                "supervision_only": True,
+                "blueprint": self.store.get(cursor["blueprint_ref"]),
+                "information_requirements": requirements,
+                "investigation_needs": self.store.get(cursor["research_brief_ref"])["aspects"],
+                "note": "Investigation dependencies are not claimed optimal execution order.",
+            }
         sample_id = self.store.save_sample(run_id, sample)
         self.store.event(
             run_id,
@@ -1015,6 +1092,8 @@ class Engine:
             "research",
             candidate=self.cursor(run_id).get("candidate", 0) + 1,
             research_brief_ref=None,
+            blueprint_ref=None,
+            agenda_revised=False,
             aspect_findings=[],
             aspect_index=0,
             aspect_decisions=0,

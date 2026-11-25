@@ -227,7 +227,7 @@ def resolve_citations(audit: TrajectoryAudit, options: list[dict]) -> Trajectory
     return audit
 
 
-def assess_integration(draft: QuestionDraft, steps: list[dict], audit: TrajectoryAudit, validation: dict) -> dict:
+def assess_integration(draft: QuestionDraft, steps: list[dict], audit: TrajectoryAudit, validation: dict, minimum_aspects: int = 3) -> dict:
     retained = set(validation["retained_step_ids"])
     by_id = {s["local_id"]: s for s in steps if s["local_id"] in retained}
     identities = material_identities(steps)
@@ -301,10 +301,10 @@ def assess_integration(draft: QuestionDraft, steps: list[dict], audit: Trajector
         graph.add_edges_from(("aspect:" + key, "material:" + record) for record in records)
     matching = nx.bipartite.maximum_matching(graph, top_nodes=left)
     independent_aspects = sum(node in matching for node in left)
-    if len(aspects) < 3 or len(aspects) != len(draft.aspects):
-        issues.append("At least three distinct research aspects are required")
-    if independent_aspects < 3:
-        issues.append("Fewer than three aspects have distinct, quote-backed material contributions")
+    if len(aspects) < minimum_aspects or len(aspects) != len(draft.aspects):
+        issues.append(f"At least {minimum_aspects} distinct research aspects are required")
+    if independent_aspects < minimum_aspects:
+        issues.append(f"Fewer than {minimum_aspects} aspects have distinct, quote-backed material contributions")
     if not joint:
         issues.append("No question requirement demonstrably combines multiple evidence steps")
     if not audit.integration_coherent or not draft.integration_goal.strip():

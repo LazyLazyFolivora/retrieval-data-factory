@@ -130,3 +130,29 @@ test('identity strategy is optional and sent only to a capable backend', async (
   await page.getByRole('button',{name:'开始研究',exact:true}).click()
   expect((await request).postDataJSON().orchestration_mode).toBe('identity_evidence')
 })
+
+
+test('new strategy catalog submits a semantic mode', async ({page}) => {
+  await page.route('**/api/openapi.json', route=>route.fulfill({json:{components:{schemas:{RunRequest:{properties:{orchestration_mode:{}}}}}}}))
+  await page.route('**/api/strategies', route=>route.fulfill({json:[{strategy_id:'comparative_investigation',label:'多实体比较与条件筛选',available:true,graph_operations:[]}]}))
+  await page.goto('/runs/new')
+  await page.getByLabel('研究范围',{exact:true}).fill('Compare related biological entities')
+  await page.getByLabel('编排策略').selectOption('comparative_investigation')
+  const pending=page.waitForRequest(r=>r.url().endsWith('/api/runs')&&r.method()==='POST')
+  await page.getByRole('button',{name:'开始研究',exact:true}).click()
+  expect((await pending).postDataJSON().orchestration_mode).toBe('comparative_investigation')
+})
+
+test('selected graph strategy can be unchecked after graph source is removed', async ({page}) => {
+  await page.route('**/api/strategies',route=>route.fulfill({json:[{strategy_id:'bridge_investigation',label:'多跳连接',available:true,graph_operations:['graph.paths']}]}))
+  await page.route('**/api/sources',route=>route.fulfill({json:[{source_id:'primekg',label:'PrimeKG',configured:true,enabled:true,capabilities:[{capability_id:'graph.paths'}]},{source_id:'pubmed',label:'PubMed',configured:true,enabled:true,capabilities:[]}]}))
+  await page.goto('/productions')
+  const strategy=page.getByLabel('多跳连接',{exact:true})
+  await strategy.check()
+  await expect(strategy).toBeChecked()
+  await page.getByLabel('PrimeKG',{exact:true}).uncheck()
+  await page.getByRole('button',{name:'启动持续生产',exact:false}).click()
+  await expect(page.getByRole('alert')).toContainText('所选策略需要')
+  await strategy.uncheck()
+  await expect(strategy).not.toBeChecked()
+})

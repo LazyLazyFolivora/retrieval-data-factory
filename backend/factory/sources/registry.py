@@ -17,6 +17,26 @@ from .base import SourceError, Transport
 from .external import doi_fulltext, europe_pmc, pubmed, pubtator, structured, web
 from .graph import GraphSource, ctd_lookup, graph_relations
 
+CAPABILITY_NEEDS = {
+    "graph.resolve": ["entity_disambiguation", "identifier_resolution"],
+    "graph.neighbors": ["relationship_discovery", "candidate_set"],
+    "graph.relations": ["endpoint_relationships"],
+    "graph.common_neighbors": ["shared_intermediates", "candidate_set"],
+    "graph.paths": ["multi_hop_connections", "edge_witnesses"],
+    "external.documents.search": ["document_discovery"],
+    "external.documents.read": ["original_evidence", "study_conditions"],
+    "external.references.expand": ["linked_records"],
+}
+RECORD_NEEDS = {
+    "hgnc": ["gene_nomenclature", "aliases"],
+    "ncbi_gene": ["gene_annotation", "organism", "molecular_properties"],
+    "ensembl": ["genomic_annotation", "cross_references"],
+    "ctd": ["chemical_gene_disease_associations"],
+    "fda_labels": ["label_indications", "label_conditions", "regulatory_context"],
+    "fda_approvals": ["approval_records", "regulatory_dates"],
+    "pubmed": ["article_abstract", "study_conditions"],
+}
+
 PROFILES: dict[str, dict[str, Any]] = {
     "primekg": {
         "label": "PrimeKG",
@@ -343,7 +363,8 @@ class Registry:
                     "configuration_message": reason,
                     "version": version,
                     "capabilities": [
-                        {"capability_id": key, "operation": value[0], "arguments": value[1]}
+                        {"capability_id": key, "operation": value[0], "arguments": value[1],
+                         "information_types": RECORD_NEEDS.get(source_id, ["structured_records"]) if key.startswith("external.records.") else CAPABILITY_NEEDS.get(key, ["source_specific_information"])}
                         for key, value in profile["ops"].items()
                     ],
                 }
