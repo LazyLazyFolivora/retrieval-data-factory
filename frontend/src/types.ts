@@ -109,7 +109,7 @@ export interface Context {
   messages?: { role: string; content: unknown }[]
 }
 export interface Validation {
-  orchestration?: {mode:string; eligible:boolean; identity_necessity_explanation?:string; issues:string[]; explanation?:string; contributions?:{step_id:string;source_id:string;capability_id:string}[]; needs?:(ResearchAspect & {contributions:{requirement_id:string;step_id:string;source_id:string;description:string}[]})[]}
+  orchestration?: {mode:string; eligible:boolean; strategy_match?:boolean; strategy_issues?:string[]; cross_source_requirements?:{requirement_id:string;step_ids:string[];source_ids:string[]}[]; identity_necessity_explanation?:string; issues:string[]; explanation?:string; contributions?:{step_id:string;source_id:string;capability_id:string}[]; needs?:(ResearchAspect & {contributions:{requirement_id:string;step_id:string;source_id:string;description:string}[]})[]}
   integration?:Integration
   planning_eligible: boolean
   sufficiency: boolean

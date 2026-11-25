@@ -388,7 +388,7 @@ class Production:
                     {
                         "domain": config.domain,
                         "strategy_options": options,
-                        "strategy_instruction": "When strategy_options is nonempty, choose a listed strategy_id for each scope. Cover underrepresented strategies using previous_scopes and recent_results, but only where the scope fits the strategy. Otherwise leave strategy_id null.",
+                        "strategy_instruction": "When strategy_options is nonempty, choose a listed strategy_id for each scope. Select ONE narrow research objective in one or two sentences, with two complementary information roles for available sources; explain those roles in rationale without inventing findings. Do not stack mechanism, biomarkers, treatment efficacy and guidelines into one scope. Respect actual source data types: a gene-level association graph is not a variant or tissue-specific experimental database. Avoid broad review topics that one literature source can fully answer. Cover underrepresented strategies using previous_scopes and recent_results, but only where the scope fits the strategy. Otherwise leave strategy_id null.",
                         "count": count,
                         "available_sources": registry.candidates(config.source_ids),
                         "field_coverage": fields,

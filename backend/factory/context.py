@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from .contracts import Contract, RunRequest
 from .model import Gateway, ModelFailure
@@ -20,6 +20,13 @@ class ResearchMemory(Contract):
     unresolved: list[str] = Field(max_length=8)
     failed_queries: list[str] = Field(max_length=8)
     hypotheses: list[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("hypotheses", mode="before")
+    @classmethod
+    def bound_optional_hypotheses(cls, value):
+        # Hypotheses are optional navigation hints, never evidence. Keep the
+        # requested top five; original messages and model responses remain stored.
+        return value[:5] if isinstance(value, list) else value
 
 
 class ContextManager:

@@ -6,6 +6,8 @@
 
 现支持通用模式及关联发现、多跳连接、多实体比较、证据适用边界四种编排策略；持续生产可选择允许的策略。详见[开发方案](docs/multi-strategy-generation-development.md)和[真实验收记录](docs/multi-strategy-generation-acceptance.md)。目前已产出跨来源样本，但自动批次达标率仍需改善，不能将所有 core 样本视为综合训练题。
 
+新策略的当前目标为有证据支持的多来源综合题，初始策略偏离单独记录；旧样本不自动重新认证。本轮生成优化、实测结果及限制见[多来源优化记录](docs/multisource-generation-optimization.md)，整体边界见[能力说明](docs/current-capabilities-and-boundaries.md)。
+
 ## 环境与启动
 
 - Python **3.10**；已在 3.10.8 实测。

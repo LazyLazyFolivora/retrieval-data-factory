@@ -13,6 +13,7 @@ from factory.strategies import (
     catalog,
     extend_brief,
     next_need,
+    source_evidence_inventory,
 )
 from pydantic import ValidationError
 from test_context import SummaryFixture, history
@@ -98,18 +99,21 @@ def test_blueprint_and_requirements_are_produced_in_same_contract():
         StrategyQuestion.model_validate(payload)
 
 
-def test_graph_strategy_requires_retained_relationship_evidence_not_resolution():
+def test_strategy_adherence_is_reported_separately_from_cross_source_target():
     _, _, steps, validation = linked_case()
     validation["audit"]["strategy_fit"] = True
     validation["audit"]["strategy_explanation"] = "Fixture: actual graph contribution and complementary evidence"
     brief = {"strategy_id": "relation_discovery"}
-    assert not assess_strategy(brief, steps, validation)["eligible"]
+    assert assess_strategy(brief, steps, validation)["eligible"]
+    assert not assess_strategy(brief, steps, validation)["strategy_match"]
     steps[0]["capability_id"] = "graph.resolve"
-    assert not assess_strategy(brief, steps, validation)["eligible"]
+    assert not assess_strategy(brief, steps, validation)["strategy_match"]
     steps[0]["capability_id"] = "graph.neighbors"
     assert assess_strategy(brief, steps, validation)["eligible"]
+    assert assess_strategy(brief, steps, validation)["strategy_match"]
     validation["audit"]["strategy_fit"] = False
-    assert not assess_strategy(brief, steps, validation)["eligible"]
+    assert assess_strategy(brief, steps, validation)["eligible"]
+    assert not assess_strategy(brief, steps, validation)["strategy_match"]
 
 
 async def test_strategy_summary_omits_uncited_facts_without_losing_originals(store):
@@ -144,7 +148,9 @@ def test_unused_graph_citation_cannot_inflate_strategy_contribution():
     citation = deepcopy(validation["integration"]["verified_citations"][0])
     citation["step_id"] = "locator"
     validation["integration"]["verified_citations"].append(citation)
-    assert not assess_strategy({"strategy_id": "relation_discovery"}, steps, validation)["eligible"]
+    report = assess_strategy({"strategy_id": "relation_discovery"}, steps, validation)
+    assert not report["strategy_match"]
+    assert "locator" not in {item["step_id"] for item in report["contributions"]}
 
 
 async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervision(store):
@@ -222,6 +228,7 @@ async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervis
             target_count=1,
             translate=False,
             source_ids=["europe_pmc"],
+            budget={"max_candidates": 1},
         )
     )
     owner = "strategy-fixture"
@@ -232,9 +239,10 @@ async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervis
             store, FixtureGateway(settings.model, store, client, owner), Registry(settings, store, client, owner), owner
         )
         await engine.process(run["id"])
-    assert store.run(run["id"])["status"] == "completed"
+    assert store.run(run["id"])["status"] == "completed_with_gaps"
     sample = store.sample(store.samples(run["id"])[0]["id"])
-    assert sample["validation"]["orchestration"]["eligible"]
+    assert not sample["validation"]["orchestration"]["eligible"]
+    assert not sample["validation"]["orchestration"]["cross_source_requirements"]
     assert sample["semantic_task"]["blueprint"]["objective"] == "Compare complementary materials"
     assert sample["semantic_task"]["supervision_only"]
     assert sample["construction"]["orchestration_mode"] == "comparative_investigation"
@@ -272,3 +280,47 @@ def test_dispatch_balances_ready_strategies_without_rewriting_their_scopes():
     assert [s["id"] for s in fair_scopes(scopes, {}, 2)] == [0, 2]
     assert [s["id"] for s in fair_scopes(scopes, {"bridge_investigation": 5}, 2)] == [2, 3]
     assert len(scopes) == 4
+
+
+def test_source_inventory_tracks_actual_evidence_without_promoting_summaries():
+    _, _, steps, _ = linked_case()
+    findings = [{"aspect_id": "need", "evidence_step_ids": [steps[0]["local_id"]], "finding": "UNVERIFIED CLAIM"}]
+    steps[1]["status"] = "failed"
+    inventory = source_evidence_inventory(steps, findings)
+    assert inventory["contributing_sources"] == ["fda_labels", "ncbi_gene"]
+    assert inventory["observed_evidence"][0]["aspect_ids"] == ["need"]
+    assert "UNVERIFIED CLAIM" not in json.dumps(inventory)
+
+
+def test_cross_source_target_needs_a_joint_requirement_not_separate_source_mentions():
+    _, _, steps, validation = linked_case()
+    validation["audit"].update(strategy_fit=True, strategy_explanation="Combine distinct observed properties")
+    brief = {"strategy_id": "comparative_investigation"}
+    report = assess_strategy(brief, steps, validation)
+    assert report["eligible"] and report["cross_source_requirements"]
+    validation["integration"]["joint_requirements"] = []
+    assert not assess_strategy(brief, steps, validation)["eligible"]
+
+
+def test_cross_source_target_does_not_count_mirrors_of_the_same_material():
+    _, _, steps, validation = linked_case()
+    validation["audit"].update(strategy_fit=True, strategy_explanation="Combine distinct observed properties")
+    for citation in validation["integration"]["verified_citations"]:
+        citation["material_ids"] = ["pmid:same-paper"]
+    report = assess_strategy({"strategy_id": "comparative_investigation"}, steps, validation)
+    assert not report["eligible"]
+    assert not report["cross_source_requirements"]
+
+
+def test_inventory_is_bounded_and_does_not_copy_large_material_identifiers():
+    _, _, original, _ = linked_case()
+    steps = []
+    for index in range(32):
+        step = deepcopy(original[0])
+        step["local_id"] = f"step{index}"
+        step["observation"]["records"][0]["record_id"] = "large-identifier-" * 100
+        steps.append(step)
+    inventory = source_evidence_inventory(steps, [])
+    assert len(inventory["observed_evidence"]) == 16
+    assert inventory["omitted_step_count"] == 16
+    assert "large-identifier" not in json.dumps(inventory)

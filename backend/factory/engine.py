@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from pathlib import Path
 from typing import Any, TypedDict
@@ -50,6 +52,7 @@ from .strategies import (
     assess_strategy,
     extend_brief,
     next_need,
+    source_evidence_inventory,
 )
 from .strategies import catalog as strategy_catalog
 from .strategies import instructions as strategy_instructions
@@ -143,7 +146,7 @@ class Engine:
                 options = strategy_catalog(self.catalog(run_id))
                 if strategy != "auto" and not any(o["strategy_id"] == strategy and o["available"] for o in options):
                     raise ModelFailure("Selected strategy requires unavailable graph capabilities")
-                messages[0]["content"] += "\n" + strategy_instructions(strategy, "design")
+                messages[0]["content"] = prompt("strategy_design") + "\n" + strategy_instructions(strategy, "design")
                 messages.append({"role": "user", "content": canonical({"requested_strategy": strategy, "available_strategies": [o for o in options if o["available"]]})})
             linked = self.request(run_id).orchestration_mode == "identity_evidence"
             if linked:
@@ -250,7 +253,13 @@ class Engine:
         async with AsyncPostgresSaver.from_conn_string(self.store.checkpoint_conninfo) as saver:
             # Concurrent workers may initialize the same checkpoint schema.
             # A session lock also coordinates separate server processes.
-            await saver.conn.execute("SELECT pg_advisory_lock(hashtextextended(current_schema(),0))")
+            # A blocking lock SELECT holds a transaction snapshot that concurrent
+            # index creation can wait for, deadlocking the migration owner.
+            while True:
+                lock = await saver.conn.execute("SELECT pg_try_advisory_lock(hashtextextended(current_schema(),0)) AS acquired")
+                if (await lock.fetchone())["acquired"]:
+                    break
+                await asyncio.sleep(0.1)
             try:
                 await saver.setup()
             finally:
@@ -320,11 +329,19 @@ class Engine:
                         "research_agenda": agenda,
                         "current_aspect": agenda["aspects"][cursor["aspect_index"]] if agenda else None,
                         "aspect_findings": cursor.get("aspect_findings", []),
+                        **({"source_evidence_inventory": source_evidence_inventory(
+                            self.store.steps(run_id, self.session(run_id)), cursor.get("aspect_findings", [])
+                        )} if strategy else {}),
                     }
                 ),
             }
         )
         iteration = cursor.get("research_iteration", 0)
+        if strategy and (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.work_tokens:
+            # Coverage is optional navigation metadata; never evict observations for it.
+            payload = json.loads(messages[-1]["content"])
+            payload.pop("source_evidence_inventory", None)
+            messages[-1]["content"] = canonical(payload)
         decision = await self.gateway.ask(run_id, self.session(run_id), "research", str(iteration), InvestigationDecision if strategy else Decision, messages)
         self.store.add_message(run_id, self.session(run_id), "assistant", decision.model_dump_json())
         self.change(
@@ -452,7 +469,7 @@ class Engine:
             messages = [
                 {
                     "role": "system",
-                    "content": synthesis_instructions(
+                    "content": prompt("strategy_synthesize") if strategy else synthesis_instructions(
                         "direct" if attributed else self.request(run_id).composition_mode
                     ),
                 },
@@ -475,6 +492,8 @@ class Engine:
             messages.append({"role": "user", "content": IDENTITY_INSTRUCTIONS + "\nInformation needs (not evidence):\n" + canonical(self.store.get(cursor["research_brief_ref"]))})
         if strategy:
             messages.append({"role": "user", "content": strategy_instructions(strategy, "compose")})
+            # The packet already labels source and step IDs. Avoid duplicating a
+            # whole-session inventory at the expense of the original evidence.
         if cursor.get("research_brief_ref"):
             while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.work_tokens:
                 packet_budget //= 2

@@ -3,6 +3,17 @@ from factory.context import ContextManager, MemoryFact, ResearchMemory
 from factory.contracts import RunRequest
 from factory.model import Gateway, ModelFailure
 from factory.settings import ModelSettings
+from pydantic import ValidationError
+
+
+def test_optional_hypothesis_overflow_does_not_abort_context_compaction():
+    payload = dict(goals_and_constraints=[], known_facts=[], unresolved=[], failed_queries=[])
+    hypotheses = [f"Hypothesis {i}" for i in range(8)]
+    memory = ResearchMemory(**payload, hypotheses=hypotheses)
+    assert memory.hypotheses == hypotheses[:5]
+    assert len(hypotheses) == 8
+    with pytest.raises(ValidationError):
+        ResearchMemory(**payload, hypotheses="not a list")
 
 
 class SummaryFixture(Gateway):

@@ -18,6 +18,7 @@ from ..contracts import (
     TrajectoryAudit,
 )
 from ..orchestration import LinkedGrounding
+from ..synthesis import evidence_units, material_identities
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,7 @@ class StrategySpec:
     purpose: str
     structure: str
     graph_operations: tuple[str, ...] = ()
-    version: str = "1"
+    version: str = "2"
 
 
 STRATEGIES = {
@@ -75,6 +76,8 @@ class InformationNeed(ResearchAspect):
     entities: list[str] = Field(default_factory=list, max_length=12)
     depends_on: list[str] = Field(default_factory=list, max_length=6)
     candidate_capabilities: list[str] = Field(default_factory=list, max_length=8)
+    candidate_sources: list[str] = Field(default_factory=list, max_length=8)
+    evidence_role: str = Field(default="", max_length=1000)
 
 
 class InvestigationBrief(ResearchBrief):
@@ -143,6 +146,29 @@ def extend_brief(brief: dict, needs: list[InformationNeed]) -> dict:
     ).model_dump()
 
 
+def source_evidence_inventory(steps: list[dict], findings: list[dict]) -> dict:
+    """Expose observed coverage without treating agent summaries as evidence."""
+    identities = material_identities(steps)
+    entries = []
+    for step in steps:
+        units = evidence_units(step, identities)
+        if not units:
+            continue
+        entries.append({
+            "step_id": step["local_id"],
+            "source_id": step["source_id"],
+            "capability_id": step["capability_id"],
+            "material_count": len({u["id"] for u in units}),
+            "aspect_ids": [f["aspect_id"] for f in findings if step["local_id"] in f.get("evidence_step_ids", [])],
+        })
+    return {
+        "contributing_sources": sorted({e["source_id"] for e in entries}),
+        "observed_evidence": entries[-16:],
+        "omitted_step_count": max(0, len(entries) - 16),
+        "instruction": "Coverage is not sufficiency. Find complementary information for the SAME research objective. Repeated papers through different services do not add a new contribution. Select missing information by source capabilities; do not pad with identity lookups.",
+    }
+
+
 def instructions(strategy_id: str, phase: str) -> str:
     spec = STRATEGIES.get(strategy_id)
     strategy = (
@@ -150,7 +176,7 @@ def instructions(strategy_id: str, phase: str) -> str:
         if spec
         else "Select ONE available strategy appropriate to the scope, evidence opportunities and capability catalog."
     )
-    shared = """Use an information-needs DAG, not a mandatory provider sequence. No fixed source quota, identity requirement or FDA requirement. Use actual tool observations as facts. Select providers by the information gap. A missing or failed source is not evidence of absence. Preserve comparisons, populations and uncertainty. Do not invent identifiers: discover them from public concept searches and use result references. Retain useful ordinary questions honestly when the strategy cannot be fulfilled."""
+    shared = """Use an information-needs DAG, not a mandatory provider sequence. The target is a coherent question requiring complementary evidence from multiple sources, not repeated literature summaries. No fixed provider list, identity requirement or FDA requirement. Use actual tool observations as facts. Select providers by the information gap. A missing or failed source is not evidence of absence. Preserve comparisons, populations and uncertainty. Do not invent identifiers: discover them from public concept searches and use result references. Retain useful ordinary questions honestly when the strategy cannot be fulfilled."""
     phases = {
         "design": "Design 2-4 complementary needs (maximum 6), with entities, dependencies and suggested capabilities. A synthesis itself is not an independent evidence need. Select a feasible research direction; never predeclare the answer. For graph strategies start with relationship discovery rather than a generic gene identity lookup.",
         "research": "Work on current_aspect only. Inspect existing observations first; complete_aspect with real content-bearing IDs when sufficient. Complete with a gap when unavailable. Fetch abstracts after metadata search. Propose NEW step IDs only; reuse prior observations without querying again. You may add at most two necessary needs in additional_needs ONCE per candidate when observations reveal a new gap. Never relabel an unobserved assertion as a fact. Independent queries may be batched; result-dependent queries need explicit references.",
@@ -168,6 +194,17 @@ def instructions(strategy_id: str, phase: str) -> str:
             "For composition, candidate selection or the specific endpoint-intermediate relation must be a substantive public-question obligation. "
             "Combine that structural finding with evidence that adds a different property, condition or limitation; do not replace the discovery obligation with a familiar clinical question. "
             "Keep natural wording; do not add the phrase 'knowledge graph' solely as a routing cue."
+        )
+    if phase == "research":
+        graph_guidance += (
+            " Inspect source_evidence_inventory and current_aspect.evidence_role. "
+            "Use the candidate sources when their capabilities answer this need; source substitution must preserve the information role. "
+            "If the existing sources already answer this need, reuse them and seek a different, genuinely missing property for the overall question. "
+            "Use additional_needs once for such a complementary gap if the agenda otherwise yields only overlapping literature. "
+            "Do not repeat broad review searches or infer facts from inventory metadata."
+            " Whenever using graph.resolve, the result is candidates[index].entity_ref, not entity or records. "
+            "Select the actual matching candidate and use that returned reference for neighbors/relations. "
+            "A drug_protein edge may concern metabolism or transport, not a therapeutic target; verify its role before interpreting it."
         )
     return "\n".join([strategy, shared, phases[phase], graph_guidance])
 
@@ -187,17 +224,40 @@ def assess_strategy(brief: dict, steps: list[dict], validation: dict) -> dict:
             if group and set(group) <= retained & cited:
                 supported.update(group)
     actual = [s for s in steps if s["local_id"] in supported]
+    by_id = {s["local_id"]: s for s in actual}
+    cross_source_requirements = []
+    for requirement in integration.get("joint_requirements", []):
+        for group in requirement["support_sets"]:
+            if set(group) <= by_id.keys():
+                material_sources: dict[str, set[str]] = {}
+                for citation in integration["verified_citations"]:
+                    if citation["requirement_id"] == requirement["requirement_id"] and citation["step_id"] in group:
+                        for material in citation["material_ids"]:
+                            material_sources.setdefault(material, set()).add(by_id[citation["step_id"]]["source_id"])
+                sources = sorted({next(iter(owners)) for owners in material_sources.values() if len(owners) == 1})
+                if len(sources) >= 2:
+                    cross_source_requirements.append({
+                        "requirement_id": requirement["requirement_id"],
+                        "step_ids": group,
+                        "source_ids": sources,
+                    })
     issues = []
+    if not cross_source_requirements:
+        issues.append("No joint question requirement combines verified evidence from different sources")
+    strategy_issues = []
     if not validation["audit"].get("strategy_fit"):
-        issues.append("Public question and observed evidence do not establish the chosen strategy")
+        strategy_issues.append("Public question and observed evidence do not establish the chosen strategy")
     if spec.graph_operations and not any(s["capability_id"] in spec.graph_operations for s in actual):
-        issues.append("No retained, quote-backed graph relationship contribution")
+        strategy_issues.append("No retained, quote-backed graph relationship contribution")
     return {
         "mode": spec.strategy_id,
         "version": spec.version,
         "eligible": bool(integration["eligible"] and not issues),
         "issues": issues,
+        "strategy_match": not strategy_issues,
+        "strategy_issues": strategy_issues,
         "explanation": validation["audit"].get("strategy_explanation", ""),
+        "cross_source_requirements": cross_source_requirements,
         "contributions": [
             {"step_id": s["local_id"], "source_id": s["source_id"], "capability_id": s["capability_id"]} for s in actual
         ],
