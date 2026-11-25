@@ -52,7 +52,7 @@ def compile_evidence_plan(question: EvidenceQuestion, history: list[dict]) -> Qu
                 for previous in earlier:
                     # Bare numeric IDs belong to their provider; cross-provider
                     # identity conversion is never inferred here.
-                    allowed = LOCATORS
+                    allowed = LOCATORS | ({"hgnc_id"} if source_id == "hgnc" else set())
                     if previous["source_id"] != source_id:
                         allowed = set()
                         if source_id in {"pubmed", "pubtator", "europe_pmc"} and str(value).isdigit():

@@ -119,3 +119,14 @@ test('continuous production selects visible sources and sends autonomous paralle
   await page.getByRole('button',{name:'恢复生产',exact:true}).click()
   await expect(page.getByRole('button',{name:'暂停生产',exact:true})).toBeVisible()
 })
+
+
+test('identity strategy is optional and sent only to a capable backend', async ({page}) => {
+  await page.route('**/api/openapi.json', route => route.fulfill({json:{components:{schemas:{RunRequest:{properties:{orchestration_mode:{}}}}}}}))
+  await page.goto('/runs/new')
+  await page.getByLabel('研究范围',{exact:true}).fill('Identity and research evidence scope')
+  await page.getByLabel('编排策略').selectOption('identity_evidence')
+  const request=page.waitForRequest(r=>r.url().endsWith('/api/runs')&&r.method()==='POST')
+  await page.getByRole('button',{name:'开始研究',exact:true}).click()
+  expect((await request).postDataJSON().orchestration_mode).toBe('identity_evidence')
+})

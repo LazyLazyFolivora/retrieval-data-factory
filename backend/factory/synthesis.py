@@ -67,6 +67,8 @@ def material_aliases(record: dict, step: dict) -> set[str]:
 
     for kind in ("pmid", "pmcid", "doi"):
         add(kind, record.get(kind))
+    if source == "hgnc":
+        add("hgnc", record.get("hgnc_id"))
     for key in ("id", "record_id"):
         value = str(record.get(key, ""))
         if not value:
@@ -140,6 +142,11 @@ def evidence_units(step: dict[str, Any], identities: dict[str, str] | None = Non
             "products",
             "submissions",
         }
+        if step["source_id"] in {"hgnc", "ncbi_gene", "ensembl"}:
+            content_fields.update({"symbol", "name", "hgnc_id", "alias_symbol", "prev_symbol",
+                                   "entrez_id", "status", "location", "otheraliases", "maplocation",
+                                   "genomicinfo", "organism", "tax_id", "display_name", "biotype",
+                                   "species", "seq_region_name", "start", "end", "strand", "assembly_name"})
         if record.get("relation"):
             content_fields.update({"head", "tail", "neighbor"})
         content = {key: record[key] for key in sorted(content_fields) if record.get(key)}
@@ -147,7 +154,7 @@ def evidence_units(step: dict[str, Any], identities: dict[str, str] | None = Non
             continue
         aliases = material_aliases(record, step)
         identity = min((identities or {}).get(alias, alias) for alias in aliases)
-        native = str(record.get("id", ""))
+        native = str(record.get("id") or (record.get("hgnc_id") if step["source_id"] == "hgnc" else "") or "")
         record_id = str(record.get("record_id") or record.get("doi") or native or digest(record))
 
         def strings(value):
@@ -177,7 +184,7 @@ def citation_options(steps: list[dict]) -> list[dict]:
     options = []
     for step in steps:
         for unit in evidence_units(step):
-            text = unit["texts"][0] if step["source_id"] == "primekg" else unit["texts"][-1]
+            text = unit["texts"][0] if step["source_id"] in {"primekg", "hgnc", "ncbi_gene", "ensembl"} else unit["texts"][-1]
             # Nonoverlapping source substrings; no model-written paraphrase.
             chunks = []
             while text and len(chunks) < 16:

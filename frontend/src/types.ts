@@ -26,8 +26,9 @@ export interface RunRequest {
   translate: boolean
   allow_delegation: boolean
   research_mode: 'integrative' | 'open'
+  orchestration_mode?: 'general' | 'identity_evidence'
 }
-export interface ResearchAspect { aspect_id:string; label:string; inquiry:string }
+export interface ResearchAspect { aspect_id:string; label:string; inquiry:string; role?:string; depends_on?:string[] }
 export interface ResearchAgenda { focus:string; integration_goal:string; aspects:ResearchAspect[] }
 export interface Integration {
   eligible:boolean
@@ -103,6 +104,7 @@ export interface Context {
   messages?: { role: string; content: unknown }[]
 }
 export interface Validation {
+  orchestration?: {mode:string; eligible:boolean; identity_necessity_explanation?:string; issues:string[]; needs:(ResearchAspect & {contributions:{requirement_id:string;step_id:string;source_id:string;description:string}[]})[]}
   integration?:Integration
   planning_eligible: boolean
   sufficiency: boolean

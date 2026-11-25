@@ -37,9 +37,12 @@ class RunRequest(Contract):
     allow_delegation: bool = False
     research_mode: Literal["integrative", "open"] = "integrative"
     composition_mode: Literal["direct", "evidence_graph", "attribution_first"] = "direct"
+    orchestration_mode: Literal["general", "identity_evidence"] = "general"
 
     @model_validator(mode="after")
     def composition_requires_integration(self) -> RunRequest:
+        if self.orchestration_mode != "general" and (self.research_mode != "integrative" or self.composition_mode != "direct"):
+            raise ValueError("Identity evidence orchestration requires integrative research and direct composition")
         if self.composition_mode != "direct" and self.research_mode != "integrative":
             raise ValueError("Structured composition requires integrative research mode")
         return self

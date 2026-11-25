@@ -26,6 +26,18 @@ from .evidence_graph import EvidenceComposition, synthesis_instructions, validat
 from .evidence_packet import synthesis_packet
 from .evidence_plan import compile_evidence_plan
 from .model import BudgetExceeded, Gateway, ModelFailure, contract_messages
+from .orchestration import (
+    AUDIT_INSTRUCTIONS,
+    RESEARCH_INSTRUCTIONS,
+    IdentityAudit,
+    IdentityBrief,
+    LinkedQuestion,
+    contribution_report,
+    identity_locator_issues,
+)
+from .orchestration import (
+    INSTRUCTIONS as IDENTITY_INSTRUCTIONS,
+)
 from .sources.base import SourceError
 from .sources.registry import Registry
 from .store import Store, canonical, digest
@@ -105,12 +117,15 @@ class Engine:
                     ),
                 },
             ]
+            linked = self.request(run_id).orchestration_mode == "identity_evidence"
+            if linked:
+                messages[0]["content"] += "\n" + IDENTITY_INSTRUCTIONS
             brief = await self.gateway.ask(
                 run_id,
                 self.session(run_id),
                 "research_design",
                 str(cursor.get("candidate", 0)),
-                ResearchBrief,
+                IdentityBrief if linked else ResearchBrief,
                 messages,
             )
             self.change(
@@ -242,7 +257,10 @@ class Engine:
                     ),
                 )
                 return
-        messages = await self.context.prepare(run_id, self.session(run_id), prompt("research"), self.catalog(run_id))
+        system = prompt("research")
+        if request.orchestration_mode == "identity_evidence":
+            system += "\n" + RESEARCH_INSTRUCTIONS
+        messages = await self.context.prepare(run_id, self.session(run_id), system, self.catalog(run_id))
         messages.append(
             {
                 "role": "user",
@@ -275,10 +293,18 @@ class Engine:
             self.finish_aspect(run_id, decision)
             return
         if decision.kind == "plan":
+            if request.orchestration_mode == "identity_evidence":
+                issues = identity_locator_issues(decision.actions, self.store.steps(run_id, self.session(run_id)), request.research_scope)
+                if issues:
+                    self.feedback(run_id, "\n".join(issues))
+                    return
             earlier = {s["local_id"] for s in self.store.steps(run_id, self.session(run_id))}
             newly = {a.step_id for a in decision.actions}
             if not decision.actions or earlier & newly:
-                self.feedback(run_id, "A plan needs new unique step IDs; prior steps are already recorded.")
+                message = "A plan needs new unique step IDs; prior steps are already recorded."
+                if request.orchestration_mode == "identity_evidence":
+                    message += " Existing IDs: " + ", ".join(sorted(earlier)) + ". Reuse their observations by citing evidence_step_ids in complete_aspect when they answer current_aspect. Only propose NEW actions for missing information, with fresh IDs. Do not restart the whole agenda."
+                self.feedback(run_id, message)
                 return
             graph = nx.DiGraph()
             graph.add_nodes_from(newly)
@@ -360,6 +386,8 @@ class Engine:
         structured = integrated and self.request(run_id).composition_mode == "evidence_graph"
         attributed = integrated and self.request(run_id).composition_mode == "attribution_first"
         schema = EvidenceComposition if structured else SynthesisQuestion if integrated else QuestionDraft
+        if self.request(run_id).orchestration_mode == "identity_evidence":
+            schema = LinkedQuestion
         if cursor.get("research_brief_ref"):
             findings = cursor.get("aspect_findings", [])
             steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.session(run_id))}.values())
@@ -387,6 +415,8 @@ class Engine:
                 + canonical([r["question"] for r in self.store.samples(run_id)]),
             }
         )
+        if self.request(run_id).orchestration_mode == "identity_evidence":
+            messages.append({"role": "user", "content": IDENTITY_INSTRUCTIONS + "\nInformation needs (not evidence):\n" + canonical(self.store.get(cursor["research_brief_ref"]))})
         if cursor.get("research_brief_ref"):
             while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.work_tokens:
                 packet_budget //= 2
@@ -604,8 +634,9 @@ class Engine:
         draft, cursor = self.active_draft(run_id), self.cursor(run_id)
         steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.replay_session(run_id))}.values())
         quotes = citation_options(steps)
+        linked = self.request(run_id).orchestration_mode == "identity_evidence"
         messages = [
-            {"role": "system", "content": prompt("audit")},
+            {"role": "system", "content": prompt("audit") + ("\n" + AUDIT_INSTRUCTIONS if linked else "")},
             {
                 "role": "user",
                 "content": canonical(
@@ -637,13 +668,18 @@ class Engine:
             self.replay_session(run_id),
             "trajectory_audit",
             "audit",
-            TrajectoryAudit,
+            IdentityAudit if linked else TrajectoryAudit,
             messages,
             output_tokens=5000,
         )
         audit = resolve_citations(audit, quotes)
         validation = assess(draft, steps, audit)
         validation["integration"] = assess_integration(draft, steps, audit, validation)
+        if self.request(run_id).orchestration_mode == "identity_evidence":
+            report = contribution_report(self.store.get(cursor["research_brief_ref"]), draft, steps, validation)
+            validation["orchestration"] = report
+            validation["integration"]["eligible"] = report["eligible"]
+            validation["integration"]["issues"].extend(report["issues"])
         variant_payload = {
             "variant": cursor.get("variant", 0),
             "plan": [a.model_dump() for a in draft.reference_plan],
@@ -705,7 +741,10 @@ class Engine:
                 "once",
                 AnswerReview,
                 [
-                    {"role": "system", "content": prompt("review")},
+                    {"role": "system", "content": prompt("review") + (
+                        "\nFor FDA evidence distinguish Indications and Usage from Clinical Studies eligibility. A trial exclusion is not an explicit regulatory contraindication or proof of no benefit. Correct this locally if the question is otherwise supported."
+                        if self.request(run_id).orchestration_mode == "identity_evidence" else ""
+                    )},
                     {
                         "role": "user",
                         "content": canonical(
@@ -731,6 +770,9 @@ class Engine:
             validation["sufficiency"] = False
             validation["integration"]["eligible"] = False
             validation["integration"]["issues"].append("Lightweight review found a question/evidence scope mismatch")
+            if "orchestration" in validation:
+                validation["orchestration"]["eligible"] = False
+                validation["orchestration"]["issues"].append("Lightweight review found a question/evidence scope mismatch")
         if validation["planning_eligible"]:
             collection, status = "core", "accepted"
         elif validation["sufficiency"] and validation["parameter_visibility"] and validation["execution"]["passed"]:
@@ -875,6 +917,16 @@ class Engine:
             },
             "created": utcnow(),
         }
+        if self.request(run_id).orchestration_mode == "identity_evidence":
+            sample["construction"]["orchestration_mode"] = "identity_evidence"
+            sample["construction"]["orchestration_prompt_version"] = digest([IDENTITY_INSTRUCTIONS, RESEARCH_INSTRUCTIONS, AUDIT_INSTRUCTIONS])
+            sample["semantic_task"] = {
+                "supervision_only": True,
+                "integration_goal": draft.integration_goal,
+                "information_requirements": requirements,
+                "investigation_needs": self.store.get(cursor["research_brief_ref"])["aspects"],
+                "note": "Construction dependencies are not verified optimal solution dependencies.",
+            }
         sample_id = self.store.save_sample(run_id, sample)
         self.store.event(
             run_id,
