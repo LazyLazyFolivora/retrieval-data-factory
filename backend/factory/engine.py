@@ -8,6 +8,7 @@ import networkx as nx
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 
+from .attribution import compose_attributed
 from .context import ContextManager
 from .contracts import (
     Action,
@@ -357,6 +358,7 @@ class Engine:
         cursor = self.cursor(run_id)
         integrated = bool(cursor.get("research_brief_ref"))
         structured = integrated and self.request(run_id).composition_mode == "evidence_graph"
+        attributed = integrated and self.request(run_id).composition_mode == "attribution_first"
         schema = EvidenceComposition if structured else SynthesisQuestion if integrated else QuestionDraft
         if cursor.get("research_brief_ref"):
             findings = cursor.get("aspect_findings", [])
@@ -364,7 +366,12 @@ class Engine:
             packet_budget = self.gateway.config.work_tokens * 2
             packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
             messages = [
-                {"role": "system", "content": synthesis_instructions(self.request(run_id).composition_mode)},
+                {
+                    "role": "system",
+                    "content": synthesis_instructions(
+                        "direct" if attributed else self.request(run_id).composition_mode
+                    ),
+                },
                 {"role": "user", "content": canonical(packet)},
             ]
         else:
@@ -402,7 +409,25 @@ class Engine:
                 )
                 return
         session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
-        response = await self.gateway.ask(run_id, session, "compose", "draft", schema, messages)
+        if attributed:
+            try:
+                response = await compose_attributed(
+                    self.gateway,
+                    run_id,
+                    session,
+                    self.request(run_id).research_scope,
+                    [s for s in steps if s["local_id"] in visible_evidence],
+                    [r["question"] for r in self.store.samples(run_id)],
+                )
+            except ValueError as exc:
+                reason = "Invalid attribution selection or mapping: " + str(exc)
+                self.feedback(run_id, reason)
+                self.change(
+                    run_id, "next", rejected_reason=reason, candidate_feedback={"rejected": True, "reason": reason}
+                )
+                return
+        else:
+            response = await self.gateway.ask(run_id, session, "compose", "draft", schema, messages)
         proposed = response.draft if structured else response
         if integrated:
             selected = {sid for requirement in proposed.requirements for sid in requirement.evidence_steps}
@@ -413,7 +438,7 @@ class Engine:
                 if step["local_id"] in selected
                 for unit in evidence_units(step, identities)
             }
-            if len(materials) < 3 and len(proposed.aspects) >= 3:
+            if not attributed and len(materials) < 3 and len(proposed.aspects) >= 3:
                 response = await self.gateway.ask(
                     run_id,
                     session,

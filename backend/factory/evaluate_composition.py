@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from .attribution import compose_attributed
 from .contracts import Budget, RunRequest, SynthesisQuestion, uid, utcnow
 from .evidence_graph import EvidenceComposition, synthesis_instructions, validate_evidence_graph
 from .evidence_plan import compile_evidence_plan
@@ -25,13 +26,15 @@ from .store import Store, canonical, digest
 from .synthesis import evidence_units, material_identities
 
 
-async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
+async def evaluate(corpus_path: Path, output: Path, repeats: int, protocol: str = "graph") -> None:
     corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
     settings = load_settings()
     if settings.model.output_tokens < 8192:
         raise ValueError("This protocol requires the same 8192 output allowance in both arms")
     if not corpus or not 1 <= repeats <= 5:
         raise ValueError("Use a nonempty frozen corpus and 1–5 repeats")
+    if protocol not in {"graph", "attribution"}:
+        raise ValueError("Unknown comparison protocol")
     for data in corpus.values():
         if not data["packet"]["actual_aspect_evidence"]:
             raise ValueError("Frozen packets must contain actual evidence")
@@ -47,10 +50,15 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
         "evaluate_composition.py",
         "prompts/synthesize.md",
         "prompts/evidence_graph.md",
+        "attribution.py",
+        "prompts/attribute_select.md",
+        "prompts/attribute_generate.md",
+        "prompts/revise_evidence.md",
     ]
     result = {
         "protocol": {
             "started": utcnow(),
+            "comparison": protocol,
             "model": settings.model.model,
             "output_tokens": 8192,
             "temperature": 0.25,
@@ -71,7 +79,7 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
     try:
         async with httpx.AsyncClient(trust_env=False) as client:
 
-            async def one(label: str, mode: str, repeat: int) -> None:
+            async def one(label: str, mode: str, repeat: int, parent: dict | None = None) -> dict:
                 async with semaphore:
                     data = corpus[label]
                     run = store.create_run(
@@ -79,7 +87,7 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
                             research_scope=f"Frozen composition diagnostic: {label} {mode} {repeat}",
                             target_count=1,
                             translate=False,
-                            composition_mode=mode,
+                            composition_mode="direct" if mode == "revise_once" else mode,
                             budget=Budget(
                                 max_model_calls=4, max_tool_calls=2, max_total_tokens=120000, max_seconds=900
                             ),
@@ -97,24 +105,61 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
                         "packet_digest": digest(data["packet"]),
                     }
                     try:
-                        schema = EvidenceComposition if mode == "evidence_graph" else SynthesisQuestion
-                        response = await Gateway(settings.model, store, client).ask(
-                            run["id"],
-                            run["id"] + ":eval",
-                            "compose_comparison",
-                            "draft",
-                            schema,
-                            [
-                                {"role": "system", "content": synthesis_instructions(mode)},
-                                {"role": "user", "content": canonical(data["packet"])},
-                            ],
-                            output_tokens=8192,
-                            repair=False,
-                        )
+                        gateway = Gateway(settings.model, store, client)
+                        visible = {item["step_id"] for item in data["packet"]["actual_aspect_evidence"]}
+                        if mode == "attribution_first":
+                            response = await compose_attributed(
+                                gateway,
+                                run["id"],
+                                run["id"] + ":eval",
+                                data["packet"]["research_scope"],
+                                [step for step in data["steps"] if step["local_id"] in visible],
+                                [],
+                                repair=False,
+                            )
+                            with store.connect() as db:
+                                artifact = db.execute(
+                                    "SELECT payload_ref FROM artifacts WHERE run_id=%s AND kind=%s ORDER BY created DESC LIMIT 1",
+                                    (run["id"], "composition.attribution"),
+                                ).fetchone()
+                            row["attribution"] = store.get(artifact["payload_ref"])
+                        else:
+                            schema = EvidenceComposition if mode == "evidence_graph" else SynthesisQuestion
+                            if mode == "revise_once":
+                                row["initial_run_id"] = parent["run_id"]
+                                previous = parent.get("candidate") or parent.get("raw_output")
+                                if not previous:
+                                    raise ValueError("No original model output is available for the one-shot revision")
+                                messages = [
+                                    {
+                                        "role": "system",
+                                        "content": (source / "prompts/revise_evidence.md").read_text(encoding="utf-8"),
+                                    },
+                                    {
+                                        "role": "user",
+                                        "content": canonical(
+                                            {"evidence_packet": data["packet"], "previous_candidate": previous}
+                                        ),
+                                    },
+                                ]
+                            else:
+                                messages = [
+                                    {"role": "system", "content": synthesis_instructions(mode)},
+                                    {"role": "user", "content": canonical(data["packet"])},
+                                ]
+                            response = await gateway.ask(
+                                run["id"],
+                                run["id"] + ":eval",
+                                "compose_comparison",
+                                "draft",
+                                schema,
+                                messages,
+                                output_tokens=8192,
+                                repair=False,
+                            )
                         draft = response.draft if mode == "evidence_graph" else response
                         row["candidate"] = draft.model_dump()
                         selected = {sid for req in draft.requirements for sid in req.evidence_steps}
-                        visible = {item["step_id"] for item in data["packet"]["actual_aspect_evidence"]}
                         row["hidden_selected_steps"] = sorted(selected - visible)
                         if mode == "evidence_graph":
                             row["evidence_graph"] = response.evidence_graph.model_dump()
@@ -137,8 +182,34 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
                             row["compilation_error"] = str(exc)
                     except Exception as exc:
                         row["error"] = type(exc).__name__ + ": " + str(exc)
+                        if mode == "attribution_first":
+                            with store.connect() as db:
+                                artifacts = db.execute(
+                                    "SELECT kind,payload_ref FROM artifacts WHERE run_id=%s AND kind IN (%s,%s)",
+                                    (run["id"], "composition.attribution_selection", "composition.invalid_attribution"),
+                                ).fetchall()
+                            row["attribution_diagnostics"] = {a["kind"]: store.get(a["payload_ref"]) for a in artifacts}
+                            row["stage_outputs"] = {}
+                            row["failed_stage"] = "attribution_mapping"
+                            call = None
+                            for stage in ("attribute_select", "attribute_generate"):
+                                stage_call = store.call(run["id"] + f":eval:model:compose:{stage}:attempt0")
+                                if stage_call:
+                                    call = stage_call
+                                    if stage_call["status"] != "succeeded":
+                                        row["failed_stage"] = stage
+                                    if stage_call.get("response_ref"):
+                                        row["stage_outputs"][stage] = store.get(stage_call["response_ref"])
+                        else:
+                            call = store.call(run["id"] + ":eval:model:compose_comparison:draft:attempt0")
+                        if call and call.get("response_ref"):
+                            row["raw_output"] = store.get(call["response_ref"]).get("content", "")
                     finally:
-                        row["usage"] = store.usage(run["id"])
+                        row["incremental_usage"] = store.usage(run["id"])
+                        row["usage"] = {
+                            key: value + (parent["usage"].get(key, 0) if parent else 0)
+                            for key, value in row["incremental_usage"].items()
+                        }
                         store.artifact(run["id"], "diagnostic.composition", row)
                         store.update_run(run["id"], status="checked", error=row.get("error", ""))
                         store.release(run["id"], run["lease_owner"])
@@ -151,16 +222,26 @@ async def evaluate(corpus_path: Path, output: Path, repeats: int) -> None:
                         ),
                         flush=True,
                     )
+                    return row
 
-            jobs = [
-                (label, mode, repeat)
-                for repeat in range(repeats)
-                for label in corpus
-                for mode in ("direct", "evidence_graph")
-            ]
+            async def control(label: str, repeat: int) -> None:
+                initial = await one(label, "direct", repeat)
+                await one(label, "revise_once", repeat, initial)
+
+            modes = ("direct", "evidence_graph") if protocol == "graph" else ("control", "attribution_first")
+            jobs = [(label, mode, repeat) for repeat in range(repeats) for label in corpus for mode in modes]
             random.Random(20261125).shuffle(jobs)
-            await asyncio.gather(*(one(*job) for job in jobs))
+            await asyncio.gather(
+                *(
+                    control(label, repeat) if mode == "control" else one(label, mode, repeat)
+                    for label, mode, repeat in jobs
+                )
+            )
         result["protocol"]["finished"] = utcnow()
+        result["protocol"]["actual_usage"] = {
+            key: sum(row["incremental_usage"][key] for row in result["results"])
+            for key in result["results"][0]["incremental_usage"]
+        }
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     finally:
         store.close()
@@ -174,8 +255,9 @@ def main() -> None:
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--protocol", choices=["graph", "attribution"], default="graph")
     args = parser.parse_args()
-    asyncio.run(evaluate(args.corpus, args.output, args.repeats))
+    asyncio.run(evaluate(args.corpus, args.output, args.repeats, args.protocol))
 
 
 if __name__ == "__main__":

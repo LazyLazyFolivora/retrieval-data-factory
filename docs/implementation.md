@@ -54,6 +54,8 @@ capability_id 表示检索方法；semantic_args 是对象和限定条件；info
 
 实验参数 `composition_mode=evidence_graph` 使用 `EvidenceComposition`（图及原有 draft）代替直接输出题目；普通模式保持默认。`evidence_graph.py` 检查引用、无环依赖、缺口隔离及要求与材料对应，报告明确标记 `semantic_status=not_checked`。图保存在 `composition.evidence_graph` 产物及事件中，事件的 `content_ref` 可通过材料接口读取；不加入公开解题输入或训练目标。缩包时与 Gateway 共用 `contract_messages`，将输出 schema 一并计入输入预算。实验不增加固定的模型调用，细节见 [试验协议与结果](evidence-graph-pilot.md)。
 
+`composition_mode=attribution_first` 由 `attribution.py` 实现两个生成调用：`EvidenceSelection` 只选真实片段 ID；`AttributedQuestion` 输出信息要求和带出处的答案片段。两次请求分别计入完整 schema 和消息预算，截减只删完整片段/记录并记录省略数。编译器验证局部映射和全局覆盖，再生成原有 `SynthesisQuestion`；语义仍由既有流程处理，不追加审核 Agent。成功的选择按候选 session、实际输入、模型配置指纹保存，显式恢复同输入时复用选择，不重复付费。修改证据/范围/配置会使选择失效。原始选择、失败响应、成功归属均为私有产物；成功事件带材料引用，默认导出不暴露这些私有构造记录。详见 [先选证据实验](attribution-first-experiment.md)。
+
 下一候选的纲要设计使用新的有界上下文，明确传入上次实际方面覆盖、联合支持、缺失信息或最新拒绝原因。不会只提供“综合性不足”这一笼统标签；编译失败也会替换陈旧反馈。
 
 现有轨迹审核同时提供方面关联、跨方面支持集合和短原文引用。`synthesis.py` 核对实际内容、论文别名、方面与不同材料的匹配和联合支持。至少三方面、三个不同材料、一个跨方面综合要求通过后，`validation.integration.eligible=true`。普通核心题仍保存，但不计入综合目标。前端可筛选综合题；导出请求 `integrative_only=true` 可只导出此子集。

@@ -88,6 +88,8 @@ npm run dev -- --host 0.0.0.0 --port 5173
 
 可选的证据依赖图出题实验通过 Web API 的 `composition_mode=evidence_graph` 启用，仅用于综合研究，默认仍为 `direct`。一次出题返回证据节点、依赖、缺口和题目；程序检查不等于语义证明。启用方法及冻结对照结果见 [证据依赖结构实验](docs/evidence-graph-pilot.md)。
 
+另有 `composition_mode=attribution_first` 实验：先选原文编号，再生成带对应出处的题目与答案片段，程序回填引用。选择结果可在同输入的任务恢复中复用。该模式仅核对来源和映射，不保证推导正确，默认不启用。与直接生成、一次修订的真实对照及论文来源见 [先选证据实验](docs/attribution-first-experiment.md)。
+
 ## 模型上下文
 
 `context_window=131072` 表示单次输入与输出共享的总窗口。默认工作输入预算 48000、输出预留 8192、安全余量 4096。vLLM 的 `max_num_batched_tokens` 不是单次上下文上限。
