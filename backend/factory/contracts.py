@@ -169,7 +169,8 @@ class EvidenceQuestion(Contract):
 
 
 class SynthesisQuestion(EvidenceQuestion):
-    aspects: list[ResearchAspect] = Field(min_length=3, max_length=4)
+    # Honest simpler candidates may be retained, but do not meet integration targets.
+    aspects: list[ResearchAspect] = Field(min_length=1, max_length=4)
     integration_goal: str = Field(min_length=10, max_length=1500)
 
 

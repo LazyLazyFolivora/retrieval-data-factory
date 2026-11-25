@@ -21,6 +21,7 @@ from .contracts import (
     Translation,
     utcnow,
 )
+from .evidence_packet import synthesis_packet
 from .evidence_plan import compile_evidence_plan
 from .model import BudgetExceeded, Gateway, ModelFailure
 from .sources.base import SourceError
@@ -355,31 +356,12 @@ class Engine:
         cursor = self.cursor(run_id)
         if cursor.get("research_brief_ref"):
             findings = cursor.get("aspect_findings", [])
-            cited = {sid for finding in findings for sid in finding["evidence_step_ids"][-3:]}
             steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.session(run_id))}.values())
+            packet_budget = self.gateway.config.work_tokens * 2
+            packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
             messages = [
                 {"role": "system", "content": prompt("synthesize")},
-                {
-                    "role": "user",
-                    "content": canonical(
-                        {
-                            "research_scope": self.request(run_id).research_scope,
-                            "available_sources": self.catalog(run_id),
-                            "research_agenda": self.store.get(cursor["research_brief_ref"]),
-                            "aspect_findings": findings,
-                            "actual_aspect_evidence": [
-                                {
-                                    "step_id": step["local_id"],
-                                    "source_id": step["source_id"],
-                                    "observation": step["observation"],
-                                }
-                                for step in steps
-                                if step["local_id"] in cited
-                            ],
-                            "instruction": "Use ONLY the actual_aspect_evidence as findings. Agenda and summaries are provisional, not evidence. Select a coherent intersection of actual facts; adjust the final aspects accordingly. An absent comparison arm, subgroup, clinical outcome, or mechanism must not become an obligation in the question. The system will compile the recorded lookup paths of your selected evidence steps.",
-                        }
-                    ),
-                },
+                {"role": "user", "content": canonical(packet)},
             ]
         else:
             messages = await self.context.prepare(run_id, self.session(run_id), prompt("compose"), self.catalog(run_id))
@@ -387,13 +369,34 @@ class Engine:
             {
                 "role": "user",
                 "content": (
-                    "Produce one integrative question. Select evidence_steps from actual_aspect_evidence; do not create a plan. Existing questions:\n"
+                    "Produce one evidence-grounded question, comprehensive when supported. Select evidence_steps only from actual_aspect_evidence; do not create a plan. Existing questions:\n"
                     if cursor.get("research_brief_ref")
                     else "Produce one new evidence-compositional research question. You may propose at most one shorter alternative plan using available capabilities. Requirements' evidence_steps refer to the reference_plan IDs. Existing questions:\n"
                 )
                 + canonical([r["question"] for r in self.store.samples(run_id)]),
             }
         )
+        if cursor.get("research_brief_ref"):
+            while (await self.gateway.count(messages))[0] > max(512, self.gateway.config.work_tokens - 2500):
+                packet_budget //= 2
+                packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
+                messages[1]["content"] = canonical(packet)
+                if not packet["actual_aspect_evidence"]:
+                    break
+            visible_evidence = {item["step_id"] for item in packet["actual_aspect_evidence"]}
+            self.store.event(run_id, "compose.evidence_packaged", packet["coverage"])
+            if not visible_evidence:
+                if not packet["coverage"]["cited_step_count"]:
+                    reason = "No content-bearing discovery was supplied by research"
+                elif not packet["coverage"]["omitted_step_ids"]:
+                    reason = "Cited steps contain no successful content-bearing discovery"
+                else:
+                    reason = "No visible content-bearing discovery fits the composition input budget"
+                self.feedback(run_id, reason)
+                self.change(
+                    run_id, "next", rejected_reason=reason, candidate_feedback={"rejected": True, "reason": reason}
+                )
+                return
         session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
         integrated = bool(cursor.get("research_brief_ref"))
         schema = SynthesisQuestion if integrated else QuestionDraft
@@ -407,7 +410,7 @@ class Engine:
                 if step["local_id"] in selected
                 for unit in evidence_units(step, identities)
             }
-            if len(materials) < 3:
+            if len(materials) < 3 and len(proposed.aspects) >= 3:
                 proposed = await self.gateway.ask(
                     run_id,
                     session,
@@ -424,6 +427,13 @@ class Engine:
                     ],
                 )
         try:
+            if integrated:
+                hidden = {sid for req in proposed.requirements for sid in req.evidence_steps} - visible_evidence
+                if hidden:
+                    raise ValueError(
+                        "Every selected step must be a visible content-bearing discovery; unavailable steps: "
+                        + ", ".join(sorted(hidden))
+                    )
             draft = compile_evidence_plan(proposed, steps) if integrated else proposed
         except ValueError as exc:
             self.store.artifact(run_id, "draft.invalid_evidence", {"draft": proposed.model_dump(), "error": str(exc)})
