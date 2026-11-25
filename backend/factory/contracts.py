@@ -250,3 +250,5 @@ class ExportRequest(Contract):
     languages: list[Literal["en", "zh"]] = Field(default_factory=lambda: ["en", "zh"])
     include_evidence: bool = True
     integrative_only: bool = False
+    training_purpose: Literal["all", "planner", "answer"] = "all"
+    include_task_variants: bool = False

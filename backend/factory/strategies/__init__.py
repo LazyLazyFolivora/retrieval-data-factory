@@ -28,7 +28,7 @@ class StrategySpec:
     purpose: str
     structure: str
     graph_operations: tuple[str, ...] = ()
-    version: str = "2"
+    version: str = "4"
 
 
 STRATEGIES = {
@@ -103,10 +103,19 @@ class InvestigationDecision(Decision):
     additional_needs: list[InformationNeed] = Field(default_factory=list, max_length=2)
 
 
+class RetrievalUnknown(Contract):
+    requirement_id: str
+    missing_information: str = Field(min_length=5, max_length=1000)
+    evidence_role: str = Field(min_length=5, max_length=1000)
+    evidence_steps: list[str] = Field(min_length=1, max_length=20)
+
+
 class Blueprint(Contract):
     objective: str = Field(min_length=10, max_length=1500)
     combination: str = Field(min_length=10, max_length=1500)
     public_starting_information: str = Field(min_length=3, max_length=1500)
+    retrieval_unknowns: list[RetrievalUnknown] = Field(default_factory=list, max_length=12)
+    unresolved_gaps: list[str] = Field(default_factory=list, max_length=12)
 
 
 class StrategyRequirement(Requirement):
@@ -123,13 +132,32 @@ class StrategyQuestion(SynthesisQuestion):
         ids = {a.aspect_id for a in self.aspects}
         if len(ids) != len(self.aspects) or any(not set(r.aspect_ids) <= ids for r in self.requirements):
             raise ValueError("Every requirement must refer to a distinct declared information need")
+        requirements = {r.requirement_id: r for r in self.requirements}
+        unknowns = self.blueprint.retrieval_unknowns
+        if len({u.requirement_id for u in unknowns}) != len(unknowns):
+            raise ValueError("Retrieval unknowns must have unique requirement IDs")
+        for unknown in unknowns:
+            if unknown.requirement_id not in requirements or not set(unknown.evidence_steps) <= set(requirements[unknown.requirement_id].evidence_steps):
+                raise ValueError("Retrieval unknown must map to a declared requirement and its actual evidence steps")
         return self
+
+
+class UnknownCheck(Contract):
+    requirement_id: str
+    requested_by_question: bool = Field(description="Does the PUBLIC question ask the solver to establish this information? Ignore whether tool results contain it.")
+    answer_given_in_question: bool = Field(description="Does the PUBLIC question or public_context already STATE the answer to this requirement? Tool observations and private blueprint are NOT public premises.")
+    public_answer_quote: str = Field(default="", max_length=1000, description="If answer_given_in_question is true, quote the exact answer-bearing words from question/public_context, never from evidence. Otherwise empty.")
+    covered: bool = Field(description="Do the actual TOOL observations cover the requested information? This is separate from what the question already states.")
+    explanation: str = Field(min_length=5, max_length=1200)
 
 
 class StrategyAudit(TrajectoryAudit):
     grounding: list[LinkedGrounding]
     strategy_fit: bool
     strategy_explanation: str = Field(min_length=10, max_length=2000)
+    integration_coherent: bool | None = None
+    integration_explanation: str = ""
+    unknown_checks: list[UnknownCheck] = Field(default_factory=list, max_length=12)
 
 
 def next_need(brief: dict, findings: list[dict]) -> int:
@@ -184,8 +212,19 @@ def instructions(strategy_id: str, phase: str) -> str:
         "audit": "Assess the public question against the chosen strategy. Set strategy_fit only if observed information genuinely realizes that strategy's semantic structure. Judge necessity with other observations held fixed; unrelated appended obligations do not qualify. Select actual citation_options for supported requirements. Missing graph contributions cannot be replaced by calling graph.resolve or listing tool names. This is a bounded semantic assessment, not proof of global optimality.",
     }
     graph_guidance = ""
+    if phase == "audit":
+        graph_guidance += (
+            " This strategy uses TWO OR MORE complementary aspects; this overrides the generic three-aspect instruction. "
+            "Explicitly output integration_coherent and integration_explanation; omitted judgment is unassessed. "
+            "For EVERY blueprint.retrieval_unknowns requirement output one unknown_checks entry: requirement_id, "
+            "requested_by_question, answer_given_in_question, public_answer_quote, covered and explanation. "
+            "For the first two judgments inspect ONLY question and public_context, NOT the evidence, requirements or blueprint. "
+            "For example 'Which pathway mediates X?' requests a pathway without giving it, even when an abstract below names the pathway: "
+            "requested_by_question=true, answer_given_in_question=false. 'Given X acts through pathway Y' DOES disclose Y; quote those public words. "
+            "Only covered examines tool observations. Do not confuse discoverable in observations with already given in the public question. "
+        )
     if spec and spec.graph_operations:
-        graph_guidance = (
+        graph_guidance += (
             "Graph workflow: graph.resolve takes name (one entity), and returns candidates, not records or a top-level entity_ref. "
             "Select the matching entity_type, then reference candidates[index].entity_ref. "
             "common_neighbors takes entities; paths takes start and target. Use target_type when studying a specific intermediate class. "

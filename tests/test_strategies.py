@@ -153,7 +153,8 @@ def test_unused_graph_citation_cannot_inflate_strategy_contribution():
     assert "locator" not in {item["step_id"] for item in report["contributions"]}
 
 
-async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervision(store):
+@pytest.mark.parametrize("repair_case", [False, True])
+async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervision(store, repair_case):
     import httpx
     from factory.engine import Engine
     from factory.settings import Settings
@@ -189,6 +190,8 @@ async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervis
                             "objective": "Compare complementary materials",
                             "combination": "Combine evidence with applicability constraints",
                             "public_starting_information": "Two named entities",
+                            "retrieval_unknowns": [{"requirement_id": r.requirement_id, "missing_information": r.description,
+                                "evidence_role": "Provides evidence for the comparison", "evidence_steps": r.evidence_steps} for r in draft.requirements],
                         },
                     }
                 )
@@ -198,6 +201,10 @@ async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervis
                         **audit.model_dump(),
                         "strategy_fit": True,
                         "strategy_explanation": "Fixture: actual complementary comparison",
+                        "unknown_checks": [{"requirement_id": r.requirement_id,
+                            "requested_by_question": not repair_case or ":repair1:" in session_id,
+                            "answer_given_in_question": False, "covered": True,
+                            "explanation": "Fixture scope mismatch requires a local revision"} for r in draft.requirements],
                     }
                 )
             return await super().ask(run_id, session_id, role, slot, schema, messages, **kwargs)
@@ -245,6 +252,11 @@ async def test_shared_engine_runs_strategy_blueprint_replay_and_private_supervis
     assert not sample["validation"]["orchestration"]["cross_source_requirements"]
     assert sample["semantic_task"]["blueprint"]["objective"] == "Compare complementary materials"
     assert sample["semantic_task"]["supervision_only"]
+    assert sample["construction"]["composition_revision"] == int(repair_case)
+    repairs = [e for e in store.events(run["id"]) if e["kind"] == "composition.repair_requested"]
+    assert len(repairs) == int(repair_case)
+    if repair_case:
+        assert all(":repair1:" in step["session_id"] for step in sample["steps"])
     assert sample["construction"]["orchestration_mode"] == "comparative_investigation"
 
 

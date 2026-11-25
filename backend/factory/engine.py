@@ -40,6 +40,7 @@ from .orchestration import (
 from .orchestration import (
     INSTRUCTIONS as IDENTITY_INSTRUCTIONS,
 )
+from .plan_recovery import recover_plan
 from .sources.base import SourceError
 from .sources.registry import Registry
 from .store import Store, canonical, digest
@@ -64,6 +65,7 @@ from .synthesis import (
     material_identities,
     resolve_citations,
 )
+from .training_handoff import assess_handoff, qualifications, trajectory_lineage
 from .validation import assess, plan_graph, private_locator_issues, reference_ids
 
 PROMPTS = Path(__file__).parent / "prompts"
@@ -101,7 +103,12 @@ class Engine:
 
     def replay_session(self, run_id: str) -> str:
         cursor = self.cursor(run_id)
-        return f"{run_id}:candidate{cursor.get('candidate', 0)}:replay{cursor.get('variant', 0)}"
+        return f"{self.candidate_session(run_id)}:replay{cursor.get('variant', 0)}"
+
+    def candidate_session(self, run_id: str) -> str:
+        cursor = self.cursor(run_id)
+        base = f"{run_id}:candidate{cursor.get('candidate', 0)}"
+        return base + (f":repair{cursor['composition_revision']}" if cursor.get("composition_revision") else "")
 
     def catalog(self, run_id: str) -> list[dict[str, Any]]:
         cursor = self.cursor(run_id)
@@ -198,14 +205,59 @@ class Engine:
         next_index = next_need(brief, findings) if self.strategy(run_id) else cursor["aspect_index"] + 1
         self.change(
             run_id,
-            "compose" if next_index == len(brief["aspects"]) else "research",
+            "compose" if next_index == len(brief["aspects"]) and not self.strategy(run_id) else "research",
             aspect_index=next_index,
             aspect_decisions=0,
             aspect_findings=findings,
+            plan_stalls=0,
             aspect_start=len(history),
         )
         self.store.event(run_id, "research.aspect_completed", finding)
         self.store.add_message(run_id, self.session(run_id), "user", canonical({"aspect_findings": findings}))
+
+    def source_gap_repair_needed(self, run_id: str) -> bool:
+        cursor = self.cursor(run_id)
+        if cursor.get("agenda_revised") or len(self.catalog(run_id)) < 2:
+            return False
+        selected = {sid for f in cursor.get("aspect_findings", []) for sid in f.get("evidence_step_ids", [])}
+        actual = [s for s in self.store.steps(run_id, self.session(run_id)) if s["local_id"] in selected]
+        sources = source_evidence_inventory(actual, cursor.get("aspect_findings", []))["contributing_sources"]
+        return len(sources) == 1
+
+    async def repair_source_gap(self, run_id: str, agenda: dict) -> None:
+        cursor = self.cursor(run_id)
+        findings = cursor.get("aspect_findings", [])
+        selected = {sid for f in findings for sid in f.get("evidence_step_ids", [])}
+        steps = [s for s in self.store.steps(run_id, self.session(run_id)) if s["local_id"] in selected]
+        packet_budget = self.gateway.config.work_tokens
+        packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
+        messages = [
+            {"role": "system", "content": "The investigation has real findings but only one contributing source. You have ONE chance to add a genuinely complementary information need using another available source. Read the actual findings and catalog: choose a genomic property, recorded relationship, applicability condition or other relevant information that changes ONE coherent comparison/selection/explanation. Do not add identity trivia, repeat a paper via a mirror, demand unavailable entity types, or force FDA for non-regulatory questions. Return kind=complete_aspect, note explaining feasibility, and additional_needs with at most ONE new need (unique aspect_id, entities, depends_on referencing existing needs, candidate_sources/capabilities, evidence_role). No tool actions in this decision. If no suitable complement is feasible, additional_needs=[] and explain the gap. Actual querying follows through the normal research agent."},
+            {"role": "user", "content": canonical({"agenda": agenda, "evidence_packet": packet, "available_sources": self.catalog(run_id)})},
+        ]
+        while (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.work_tokens:
+            packet_budget //= 2
+            packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
+            if packet_budget < 256 or not packet["actual_aspect_evidence"]:
+                self.store.event(run_id, "research.source_gap_skipped", {"reason": "Full revision contract and evidence exceed working context budget"})
+                self.change(run_id, "compose", agenda_revised=True)
+                return
+            messages[1]["content"] = canonical({"agenda": agenda, "evidence_packet": packet, "available_sources": self.catalog(run_id)})
+        decision = await self.gateway.ask(run_id, self.session(run_id), "research_gap", str(cursor.get("candidate", 0)), InvestigationDecision, messages)
+        if len(decision.additional_needs) > 1:
+            self.feedback(run_id, "Source-gap revision proposed more than one need; retaining the original investigation.")
+            self.change(run_id, "compose", agenda_revised=True)
+            return
+        try:
+            revised = extend_brief(agenda, decision.additional_needs)
+        except ValueError as exc:
+            self.feedback(run_id, "Source-gap revision was invalid: " + str(exc))
+            self.change(run_id, "compose", agenda_revised=True)
+            return
+        self.store.event(run_id, "research.source_gap_revision", decision.model_dump())
+        self.change(run_id, "research" if decision.additional_needs else "compose", agenda_revised=True,
+                    research_brief_ref=self.store.put(revised), aspect_index=next_need(revised, findings),
+                    aspect_decisions=0, plan_stalls=0, aspect_start=len(self.store.steps(run_id, self.session(run_id))))
 
     async def route(self, state: State) -> str:
         run_id = state["run_id"]
@@ -292,6 +344,9 @@ class Engine:
             agenda = await self.prepare_agenda(run_id)
             cursor = self.cursor(run_id)
             if cursor["aspect_index"] >= len(agenda["aspects"]):
+                if self.strategy(run_id) and self.source_gap_repair_needed(run_id):
+                    await self.repair_source_gap(run_id, agenda)
+                    return
                 self.change(run_id, "compose")
                 return
             if cursor.get("aspect_decisions", 0) >= 6:
@@ -363,6 +418,25 @@ class Engine:
             self.finish_aspect(run_id, decision)
             return
         if decision.kind == "plan":
+            history = self.store.steps(run_id, self.session(run_id))
+            if strategy:
+                try:
+                    recovered = recover_plan(decision.actions, history, iteration)
+                except ValueError as exc:
+                    self.plan_stalled(run_id, str(exc))
+                    return
+                if recovered.reused or recovered.renamed:
+                    self.store.event(run_id, "research.plan_recovered", {
+                        "reused": recovered.reused, "renamed": recovered.renamed,
+                        "new_steps": [a.step_id for a in recovered.actions],
+                    })
+                    self.feedback(run_id, "Existing observations were reused; ID mapping: " + canonical(recovered.reused)
+                                  + ". Changed actions have fresh IDs: " + canonical(recovered.renamed)
+                                  + ". Cite existing evidence in complete_aspect or retrieve genuinely missing information.")
+                decision = decision.model_copy(update={"actions": recovered.actions})
+                if not decision.actions:
+                    self.plan_stalled(run_id, "No new action remains after reusing exact previous calls. Complete the current need or change the query.")
+                    return
             if request.orchestration_mode == "identity_evidence":
                 issues = identity_locator_issues(decision.actions, self.store.steps(run_id, self.session(run_id)), request.research_scope)
                 if issues:
@@ -383,14 +457,13 @@ class Engine:
                 if action.condition:
                     deps.add(action.condition.from_step)
                 if not deps <= (earlier | newly):
-                    self.feedback(
-                        run_id,
-                        "A query references an observation not yet available. Use public inputs or prior results.",
-                    )
+                    handler = self.plan_stalled if strategy else self.feedback
+                    handler(run_id, "A query references an observation not yet available. Use public inputs or prior results.")
                     return
                 graph.add_edges_from((p, action.step_id) for p in deps if p in newly)
             if not nx.is_directed_acyclic_graph(graph):
-                self.feedback(run_id, "Proposed plan is cyclic; produce an acyclic partial plan.")
+                handler = self.plan_stalled if strategy else self.feedback
+                handler(run_id, "Proposed plan is cyclic; produce an acyclic partial plan.")
                 return
             by_id = {a.step_id: a.model_dump() for a in decision.actions}
             plan = [by_id[i] for i in nx.topological_sort(graph)]
@@ -420,6 +493,20 @@ class Engine:
         self.store.add_message(run_id, self.session(run_id), "user", message)
         self.store.event(run_id, "agent.feedback", {"message": message})
 
+    def plan_stalled(self, run_id: str, reason: str) -> None:
+        cursor = self.cursor(run_id)
+        stalled = cursor.get("plan_stalls", 0) + 1
+        self.change(run_id, "research", plan_stalls=stalled)
+        self.store.event(run_id, "research.no_progress", {"attempts": stalled, "reason": reason})
+        if stalled <= 2:
+            self.feedback(run_id, reason)
+            return
+        # Preserve the failed investigation; do not promote reused metadata to evidence.
+        if cursor.get("research_brief_ref"):
+            self.finish_aspect(run_id, Decision(kind="complete_aspect", note="Unresolved after bounded plan recovery: " + reason))
+        else:
+            self.write(run_id, status="completed_with_gaps", error=reason)
+
     async def execute(self, run_id: str) -> None:
         cursor = self.cursor(run_id)
         plan = self.store.get(cursor["pending_plan_ref"])
@@ -448,7 +535,8 @@ class Engine:
                 }
             ),
         )
-        self.change(run_id, "execute" if index + 1 < len(plan) else "research", pending_index=index + 1)
+        progress = {"plan_stalls": 0} if step["status"] in {"succeeded", "empty"} and not action.capability_id.startswith("context.") else {}
+        self.change(run_id, "execute" if index + 1 < len(plan) else "research", pending_index=index + 1, **progress)
 
     async def compose(self, run_id: str) -> None:
         cursor = self.cursor(run_id)
@@ -492,6 +580,8 @@ class Engine:
             messages.append({"role": "user", "content": IDENTITY_INSTRUCTIONS + "\nInformation needs (not evidence):\n" + canonical(self.store.get(cursor["research_brief_ref"]))})
         if strategy:
             messages.append({"role": "user", "content": strategy_instructions(strategy, "compose")})
+            if cursor.get("composition_feedback"):
+                messages.append({"role": "user", "content": "Revise the previous candidate ONCE using the same actual evidence packet. Keep discovered answers out of public premises, remove unasked obligations and narrow unsupported requests. Preserve the research objective and complementary information; do not invent new results. Previous candidate and specific defects: " + canonical(cursor["composition_feedback"])})
             # The packet already labels source and step IDs. Avoid duplicating a
             # whole-session inventory at the expense of the original evidence.
         if cursor.get("research_brief_ref"):
@@ -515,7 +605,7 @@ class Engine:
                     run_id, "next", rejected_reason=reason, candidate_feedback={"rejected": True, "reason": reason}
                 )
                 return
-        session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
+        session = self.candidate_session(run_id)
         if attributed:
             try:
                 response = await compose_attributed(
@@ -727,6 +817,7 @@ class Engine:
                         "requirements": [r.model_dump() for r in draft.requirements],
                         "aspects": [a.model_dump() for a in draft.aspects],
                         "integration_goal": draft.integration_goal,
+                        "blueprint": self.store.get(cursor["blueprint_ref"]) if strategy and cursor.get("blueprint_ref") else None,
                         "citation_options": quotes,
                         "actual_steps": [
                             {
@@ -762,7 +853,11 @@ class Engine:
             validation["integration"]["eligible"] = report["eligible"]
             validation["integration"]["issues"].extend(report["issues"])
         if strategy:
+            validation["handoff"] = assess_handoff(self.store.get(cursor["blueprint_ref"]), validation, draft.question, draft.public_context)
             report = assess_strategy(self.store.get(cursor["research_brief_ref"]), steps, validation)
+            report["evidence_integration_eligible"] = report["eligible"]
+            report["eligible"] = bool(report["eligible"] and validation["handoff"]["eligible"])
+            report["issues"].extend(validation["handoff"]["issues"])
             validation["orchestration"] = report
             validation["integration"]["eligible"] = report["eligible"]
             validation["integration"]["issues"].extend(report["issues"])
@@ -789,6 +884,13 @@ class Engine:
         )
         current_variant = cursor.get("variant", 0)
         remaining_calls = self.request(run_id).budget.max_model_calls - self.store.usage(run_id)["model_calls"]
+        handoff = validation.get("handoff", {})
+        if strategy and not cursor.get("composition_revision") and remaining_calls >= 3 and handoff.get("status") == "assessed" and not handoff.get("eligible"):
+            artifact = self.store.artifact(run_id, "candidate.before_repair", {"draft": draft.model_dump(), "blueprint": self.store.get(cursor["blueprint_ref"]), "variant": variant_payload})
+            self.store.event(run_id, "composition.repair_requested", {"artifact_id": artifact, "issues": handoff["issues"]})
+            self.change(run_id, "compose", composition_revision=1, composition_original_artifact=artifact,
+                        composition_feedback={"question": draft.question, "issues": handoff["issues"]})
+            return
         if current_variant < len(self.draft(run_id).alternative_plans) and remaining_calls >= 4:
             self.change(run_id, "replay", variant=current_variant + 1, replay_index=0, variant_refs=refs)
         else:
@@ -822,7 +924,7 @@ class Engine:
         try:
             review = await self.gateway.ask(
                 run_id,
-                f"{run_id}:candidate{cursor.get('candidate', 0)}",
+                self.candidate_session(run_id),
                 "answer_review",
                 "once",
                 AnswerReview,
@@ -994,6 +1096,8 @@ class Engine:
                 "research_scope": self.request(run_id).research_scope,
                 "note": draft.construction_note,
                 "research_session": self.session(run_id),
+                "composition_revision": cursor.get("composition_revision", 0),
+                "before_repair_artifact": cursor.get("composition_original_artifact"),
                 "decision_origin": "verified_reference",
                 "input_view_kind": "public_replay_state",
                 "prompt_versions": {
@@ -1016,6 +1120,8 @@ class Engine:
         if self.strategy(run_id):
             sample["construction"]["orchestration_mode"] = self.strategy(run_id)
             sample["construction"]["strategy_version"] = STRATEGIES[self.strategy(run_id)].version
+            sample["construction"]["prompt_versions"].update({name: digest(prompt(name)) for name in ("strategy_design", "strategy_synthesize")})
+            sample["construction"]["strategy_instructions_version"] = digest([strategy_instructions(self.strategy(run_id), phase) for phase in ("design", "research", "compose", "audit")])
             sample["semantic_task"] = {
                 "supervision_only": True,
                 "blueprint": self.store.get(cursor["blueprint_ref"]),
@@ -1023,6 +1129,8 @@ class Engine:
                 "investigation_needs": self.store.get(cursor["research_brief_ref"])["aspects"],
                 "note": "Investigation dependencies are not claimed optimal execution order.",
             }
+        sample["training_qualification"] = qualifications(sample)
+        sample["trajectory_lineage"] = trajectory_lineage(self.store.steps(run_id, self.session(run_id)), steps, actual_plan)
         sample_id = self.store.save_sample(run_id, sample)
         self.store.event(
             run_id,
@@ -1034,6 +1142,7 @@ class Engine:
             "collection": collection,
             "integrative": validation["integration"]["eligible"],
             "integration_feedback": validation["integration"]["issues"],
+            "handoff_feedback": validation.get("handoff", {}),
             "actual_aspect_coverage": validation["integration"]["aspects"],
             "joint_requirements": validation["integration"]["joint_requirements"],
             "missing_information": [row for row in validation["audit"]["grounding"] if not row["supported"]],
@@ -1112,7 +1221,11 @@ class Engine:
             candidate=self.cursor(run_id).get("candidate", 0) + 1,
             research_brief_ref=None,
             blueprint_ref=None,
+            composition_revision=0,
+            composition_feedback=None,
+            composition_original_artifact=None,
             agenda_revised=False,
+            plan_stalls=0,
             aspect_findings=[],
             aspect_index=0,
             aspect_decisions=0,

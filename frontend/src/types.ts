@@ -135,6 +135,9 @@ export interface SampleSummary {
   translated: boolean
 }
 export interface Sample {
+  training_qualification?: {planner_supervision:boolean; answer_supervision:boolean; status:string; issues:string[]}
+  semantic_task?: {blueprint?: {objective:string; combination:string; public_starting_information:string; retrieval_unknowns?:{requirement_id:string;missing_information:string;evidence_role:string;evidence_steps:string[]}[]; unresolved_gaps?:string[]}}
+  trajectory_lineage?: {construction_step_ids:string[]; selected_step_ids:string[]; omitted_construction_step_ids:string[]}
   sample_id: string
   task_group_id: string
   run_id: string

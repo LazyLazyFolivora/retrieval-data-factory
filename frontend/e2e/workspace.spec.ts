@@ -1,5 +1,39 @@
 import { expect, test } from '@playwright/test'
 
+test('training export filters are sent only to a compatible backend',async({page})=>{
+  await page.route('**/api/openapi.json',route=>route.fulfill({json:{components:{schemas:{ExportRequest:{properties:{training_purpose:{},include_task_variants:{}}}}}}}))
+  await page.goto('/datasets')
+  await page.getByLabel('导出用途').selectOption('planner')
+  await page.getByLabel('保留同任务变体（按任务分配训练权重）').check()
+  const request=page.waitForRequest(r=>r.url().endsWith('/datasets/export'))
+  await page.getByRole('button',{name:'生成导出包'}).click()
+  expect((await request).postDataJSON()).toMatchObject({training_purpose:'planner',include_task_variants:true})
+})
+
+test('legacy export omits unsupported training fields',async({page})=>{
+  await page.goto('/datasets')
+  await expect(page.getByText('当前后端未提供新版训练筛选，使用原有导出接口。')).toBeVisible()
+  const request=page.waitForRequest(r=>r.url().endsWith('/datasets/export'))
+  await page.getByRole('button',{name:'生成导出包'}).click()
+  const payload=(await request).postDataJSON()
+  expect(payload).not.toHaveProperty('training_purpose')
+  expect(payload).not.toHaveProperty('include_task_variants')
+})
+
+test('sample distinguishes basic trajectory checks from training qualification',async({page})=>{
+  await page.route('**/api/samples/handoff_fixture',route=>route.fulfill({json:{
+    sample_id:'handoff_fixture',run_id:'fixture',question:'Which observations support this comparison?',public_context:{},
+    reference_answer:'Working answer',collection:'core',task_type:'comparison',answer_quality:'needs_review',steps:[],requirements:[],
+    validation:{planning_eligible:true,sufficiency:true,parameter_visibility:true,evidence_compositional:true,execution:{passed:true},necessity:[]},
+    training_qualification:{planner_supervision:false,answer_supervision:false,status:'needs_revision',issues:['Question gives away a required finding']}
+  }}))
+  await page.goto('/samples/handoff_fixture')
+  await expect(page.getByRole('heading',{name:'训练用途与信息缺口'})).toBeVisible()
+  await expect(page.getByText('综合规划训练：未取得资格 · 答案监督：未取得资格')).toBeVisible()
+  await expect(page.getByText('轨迹基础检查',{exact:true})).toBeVisible()
+  await expect(page.getByText('Question gives away a required finding')).toBeVisible()
+})
+
 // UI fixtures only: these tests never ask a production model to generate data.
 const budget={max_model_calls:28,max_tool_calls:32,max_total_tokens:350000,max_seconds:1200,max_candidates:6}
 const run={id:'fixture',research_scope:'Fixture research scope',status:'budget_exhausted',phase:'research',request:{research_scope:'Fixture research scope',target_count:1,source_ids:['pubmed'],time_range:'',budget,translate:true,allow_delegation:false},stats:{},usage:{},counts:{core:0},created:'2026-11-25T00:00:00Z',updated:'2026-11-25T00:00:00Z'}

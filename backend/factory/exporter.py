@@ -9,6 +9,7 @@ from typing import Any
 from .contracts import ExportRequest, uid, utcnow
 from .store import Store, digest
 from .synthesis import is_integrative
+from .training_handoff import route_fingerprint, task_variant_key
 
 
 def learning_views(sample: dict[str, Any]) -> dict[str, Any]:
@@ -82,15 +83,39 @@ def export_dataset(store: Store, request: ExportRequest) -> dict[str, Any]:
     group_splits: dict[str, str] = {}
     seen: set[tuple[str, str]] = set()
     samples_written = 0
+    candidates = []
     for row in reversed(rows):
         sample = store.sample(row["id"])
         if request.integrative_only and not is_integrative(sample):
             excluded["not_integrative"] += 1
             continue
-        translation = sample.pop("translation", None)
-        if "zh" in request.languages and "en" in request.languages and not translation:
+        qualification = sample.get("training_qualification", {})
+        if request.training_purpose != "all" and not qualification.get(request.training_purpose + "_supervision", False):
+            excluded["not_qualified_for_" + request.training_purpose] += 1
+            continue
+        if "zh" in request.languages and not sample.get("translation"):
             excluded["translation_pending"] += 1
             continue
+        candidates.append(sample)
+    # Prefer explicit planner-qualified variants, then checked answers. All originals
+    # remain in the library; this changes the release, never the stored research.
+    candidates.sort(key=lambda s: (
+        bool(s.get("training_qualification", {}).get("planner_supervision")),
+        bool(s.get("answer_supervision_eligible")),
+    ), reverse=True)
+    group_counts = Counter(task_variant_key(s) for s in candidates)
+    written_groups = set()
+    written_tasks = set()
+    for sample in candidates:
+        group_id = sample["task_group_id"]
+        task_key = task_variant_key(sample)
+        if not request.include_task_variants and task_key in written_tasks:
+            excluded["task_variant"] += 1
+            continue
+        translation = sample.pop("translation", None)
+        sample["training_weight"] = 1 / group_counts[task_key] if request.include_task_variants else 1.0
+        sample["task_variant_key"] = task_key
+        sample["route_fingerprint"] = route_fingerprint(sample["reference_plan"])
         group_id = sample["task_group_id"]
         split = group_splits.setdefault(
             group_id,
@@ -143,12 +168,17 @@ def export_dataset(store: Store, request: ExportRequest) -> dict[str, Any]:
             if step.get("raw_observation_ref"):
                 evidence_refs.add(step["raw_observation_ref"])
         samples_written += int(wrote)
+        if wrote:
+            written_groups.add(group_id)
+            written_tasks.add(task_key)
     manifest = {
         "schema_version": "1.0",
         "export_id": export_id,
         "created": utcnow(),
         "request": request.model_dump(),
-        "independent_samples": samples_written,
+        "independent_samples": len(written_tasks),
+        "evidence_groups": len(written_groups),
+        "sample_variants": samples_written,
         "files": dict(files),
         "excluded": dict(excluded),
         "group_split_policy": "stable task-group hash 80/10/10; translations share split",
@@ -157,6 +187,9 @@ def export_dataset(store: Store, request: ExportRequest) -> dict[str, Any]:
             "Required visible observations are embedded even when full evidence is omitted.",
             "Reference supervision is not a claim of actual public-question model choices.",
             "Auxiliary traces and stop actions are not automatically optimal targets.",
+            "Task count uses exact normalized requirements plus recorded route and public context; semantic paraphrase detection is not guaranteed.",
+            "Evidence groups control splits, not deletion. Weights sum to one per task within each language; translations are not independent tasks.",
+            "Legacy samples without explicit qualification are excluded from purpose-filtered training releases.",
         ],
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
