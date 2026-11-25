@@ -47,7 +47,7 @@ class RecoveredPlan:
 
 
 def recover_plan(actions: list[Action], history: list[dict], iteration: int) -> RecoveredPlan:
-    """Reuse exact successful/empty calls; ambiguous old/new references fail closed."""
+    """Reuse stable successful/empty calls; ambiguous old/new references fail closed."""
     if len({a.step_id for a in actions}) != len(actions):
         raise ValueError("Repeated IDs within the proposed plan are ambiguous")
     proposed = {a.step_id: a for a in actions}
@@ -80,11 +80,15 @@ def recover_plan(actions: list[Action], history: list[dict], iteration: int) -> 
             )
             for other in actions
         )
+        # A context search sees all observations available at execution time.
+        # The same query after new steps is a different read of session state.
+        dynamic = action.capability_id == "context.search"
         if (
             previous
             and referenced
             and (
-                previous["status"] not in {"succeeded", "empty"}
+                dynamic
+                or previous["status"] not in {"succeeded", "empty"}
                 or not previous.get("action")
                 or action_signature(Action.model_validate(previous["action"])) != action_signature(action)
             )
@@ -97,6 +101,7 @@ def recover_plan(actions: list[Action], history: list[dict], iteration: int) -> 
                 s
                 for s in history
                 if s["status"] in {"succeeded", "empty"}
+                and not dynamic
                 and s.get("action")
                 and action_signature(Action.model_validate(s["action"])) == action_signature(action)
             ),

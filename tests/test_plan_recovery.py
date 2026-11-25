@@ -89,8 +89,35 @@ def test_finishing_a_need_resets_its_no_progress_counter():
     def change(run_id, phase, **updates):
         state.update(updates)
 
-    host = SimpleNamespace(cursor=lambda _: state, session=lambda _: "research", strategy=lambda _: None,
-                           change=change, store=SimpleNamespace(get=lambda _: brief, steps=lambda *args: [],
-                                                               event=lambda *args: None, add_message=lambda *args: None))
+    host = SimpleNamespace(
+        cursor=lambda _: state,
+        session=lambda _: "research",
+        strategy=lambda _: None,
+        change=change,
+        store=SimpleNamespace(
+            get=lambda _: brief, steps=lambda *args: [], event=lambda *args: None, add_message=lambda *args: None
+        ),
+    )
     Engine.finish_aspect(host, "run", Decision(kind="complete_aspect", note="No evidence available"))
     assert state["aspect_index"] == 1 and state["plan_stalls"] == 0
+
+
+def test_context_search_runs_again_after_new_material_arrives():
+    first = Action(step_id="find_old", capability_id="context.search", semantic_args={"query": "TNF"})
+    material = search("new_material", "TNF signaling")
+    prior = history(first, "empty") + history(material)
+    repeated = first.model_copy(update={"step_id": "find_new"})
+    result = recover_plan([repeated], prior, 3)
+    assert [a.step_id for a in result.actions] == ["find_new"]
+    assert not result.reused
+    assert not result.renamed
+
+
+def test_context_search_collision_does_not_reuse_stale_result():
+    first = Action(step_id="find", capability_id="context.search", semantic_args={"query": "TNF"})
+    result = recover_plan([first], history(first), 4)
+    assert [a.step_id for a in result.actions] == ["find_r4_0"]
+    assert result.renamed == {"find": "find_r4_0"}
+    read = Action(step_id="view", capability_id="context.read", semantic_args={"step_id": "find"})
+    with pytest.raises(ValueError, match="ambiguous"):
+        recover_plan([first, read], history(first), 4)
