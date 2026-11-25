@@ -2,7 +2,7 @@
 
 日期：2026-11-25。分支：`feat/research-training-handoff`。
 
-本文对应 [下一阶段方案](research-to-training-next-phase.md)。真实批次的数量与质量结论将在批次完成后补齐；程序测试通过不代表模型生成质量通过。
+本文对应 [下一阶段方案](research-to-training-next-phase.md)。本轮增量已提交为 `b50f4e8`，两批真实 Web 验收已完成，详见 [完整验收记录](research-training-handoff-acceptance.md)。程序路径通过测试，生成质量尚未达到稳定训练数据要求。
 
 ## 实现路线
 
