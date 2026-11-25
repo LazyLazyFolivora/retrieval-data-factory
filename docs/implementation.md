@@ -52,6 +52,8 @@ capability_id 表示检索方法；semantic_args 是对象和限定条件；info
 
 默认 `research_mode=integrative`：研究纲要包含 3–4 个互补方面，编排器逐方面推进真实调查。`evidence_packet.py` 按预算均衡传递各方面引用的完整观察，记录省略与不可用项，不传研究角色的自由文字结论；造题角色输出 `SynthesisQuestion`，仅能选择本次输入实际可见的证据步骤。若提出三个以上方面却选取不足三份材料，允许在本次造题内局部调整一次；诚实的 1–2 方面候选不强行补足第三方面。`evidence_plan.py` 复用真实查询和参数引用闭包，生成 `QuestionDraft`。参考计划不再由造题角色凭记忆重写。自由模式 `open` 保留原有计划生成流程。此交接修复未证明总体题目质量改善，诊断见 [编排与模型能力](hallucination-diagnosis.md)。
 
+实验参数 `composition_mode=evidence_graph` 使用 `EvidenceComposition`（图及原有 draft）代替直接输出题目；普通模式保持默认。`evidence_graph.py` 检查引用、无环依赖、缺口隔离及要求与材料对应，报告明确标记 `semantic_status=not_checked`。图保存在 `composition.evidence_graph` 产物及事件中，事件的 `content_ref` 可通过材料接口读取；不加入公开解题输入或训练目标。缩包时与 Gateway 共用 `contract_messages`，将输出 schema 一并计入输入预算。实验不增加固定的模型调用，细节见 [试验协议与结果](evidence-graph-pilot.md)。
+
 下一候选的纲要设计使用新的有界上下文，明确传入上次实际方面覆盖、联合支持、缺失信息或最新拒绝原因。不会只提供“综合性不足”这一笼统标签；编译失败也会替换陈旧反馈。
 
 现有轨迹审核同时提供方面关联、跨方面支持集合和短原文引用。`synthesis.py` 核对实际内容、论文别名、方面与不同材料的匹配和联合支持。至少三方面、三个不同材料、一个跨方面综合要求通过后，`validation.integration.eligible=true`。普通核心题仍保存，但不计入综合目标。前端可筛选综合题；导出请求 `integrative_only=true` 可只导出此子集。

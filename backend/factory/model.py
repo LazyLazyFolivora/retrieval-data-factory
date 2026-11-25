@@ -24,6 +24,18 @@ class ModelFailure(RuntimeError):
     pass
 
 
+def contract_messages(schema: type[BaseModel], messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The exact messages sent to the model, including the output contract."""
+    instruction = "Return ONLY one JSON object satisfying this schema. No markdown or private reasoning.\n" + canonical(
+        schema.model_json_schema()
+    )
+    system_parts = [instruction, *(str(m["content"]) for m in messages if m["role"] == "system")]
+    return [
+        {"role": "system", "content": "\n\n".join(system_parts)},
+        *(m for m in messages if m["role"] != "system"),
+    ]
+
+
 class Gateway:
     def __init__(self, config: ModelSettings, store: Store, client: httpx.AsyncClient, owner: str | None = None):
         self.config, self.store, self.client = config, store, client
@@ -107,16 +119,7 @@ class Gateway:
         repair: bool = True,
     ) -> T:
         schema_json = schema.model_json_schema()
-        instructions = {
-            "role": "system",
-            "content": "Return ONLY one JSON object satisfying this schema. No markdown or private reasoning.\n"
-            + canonical(schema_json),
-        }
-        system_parts = [instructions["content"], *(str(m["content"]) for m in messages if m["role"] == "system")]
-        request_messages = [
-            {"role": "system", "content": "\n\n".join(system_parts)},
-            *(m for m in messages if m["role"] != "system"),
-        ]
+        request_messages = contract_messages(schema, messages)
         attempt = self.store.run(run_id)["cursor"].get("attempt", 0)
         call_id = f"{session_id}:model:{role}:{slot}:attempt{attempt}"
         previous = self.store.call(call_id)

@@ -1,0 +1,10 @@
+For this composition mode return a single EvidenceComposition object: evidence_graph first, then draft (the SynthesisQuestion described above). Build both in this call. Do not return private chain-of-thought: nodes are concise evidence-backed statements or explicit evidence gaps, not a reasoning transcript.
+
+Use a small dependency graph, usually 3–8 nodes, at most 16. Size/depth is not quality. Shared premises are allowed; cycles are not.
+- observation: a concrete finding with exact source quote(s) from visible step IDs; no premise_ids. scope preserves the population/species, variant, comparison, experimental conditions and uncertainty actually reported. Do not turn grouped-variant findings into variant-specific effects.
+- synthesis: a bounded statement comparing or combining at least two premise_ids. State what their combination supports while preserving scope. Separate observations do not automatically establish a causal bridge, a shared mechanism or therapeutic efficacy. Cite additional observed bridge evidence when needed; otherwise narrow the synthesis or record the missing relation as a gap.
+- gap: information not established by the packet. Keep such nodes separate from the draft's support. A missing relationship is not evidence that the relationship does not exist. There is no obligation to fill all gaps or retain the original broad topic.
+
+Each citation has a visible step_id and a short exact quote (10–600 characters). Titles, source IDs, agenda labels and model summaries are not evidence. Claims of support remain model judgments, not proven facts.
+
+For every draft requirement, add one requirement_support entry mapping its requirement_id to node_ids. The cited steps reachable through these nodes and their premises must equal that requirement's evidence_steps. Do not map any requirement to a gap or to a node depending on a gap. Do not add unrelated nodes or unused evidence just to make the graph bigger. The final question and reference_answer must stay within the claims and scope of the supported nodes. Return an honest smaller question if only a smaller supported combination is available.

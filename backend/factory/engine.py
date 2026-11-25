@@ -21,9 +21,10 @@ from .contracts import (
     Translation,
     utcnow,
 )
+from .evidence_graph import EvidenceComposition, synthesis_instructions, validate_evidence_graph
 from .evidence_packet import synthesis_packet
 from .evidence_plan import compile_evidence_plan
-from .model import BudgetExceeded, Gateway, ModelFailure
+from .model import BudgetExceeded, Gateway, ModelFailure, contract_messages
 from .sources.base import SourceError
 from .sources.registry import Registry
 from .store import Store, canonical, digest
@@ -354,13 +355,16 @@ class Engine:
 
     async def compose(self, run_id: str) -> None:
         cursor = self.cursor(run_id)
+        integrated = bool(cursor.get("research_brief_ref"))
+        structured = integrated and self.request(run_id).composition_mode == "evidence_graph"
+        schema = EvidenceComposition if structured else SynthesisQuestion if integrated else QuestionDraft
         if cursor.get("research_brief_ref"):
             findings = cursor.get("aspect_findings", [])
             steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.session(run_id))}.values())
             packet_budget = self.gateway.config.work_tokens * 2
             packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
             messages = [
-                {"role": "system", "content": prompt("synthesize")},
+                {"role": "system", "content": synthesis_instructions(self.request(run_id).composition_mode)},
                 {"role": "user", "content": canonical(packet)},
             ]
         else:
@@ -377,7 +381,7 @@ class Engine:
             }
         )
         if cursor.get("research_brief_ref"):
-            while (await self.gateway.count(messages))[0] > max(512, self.gateway.config.work_tokens - 2500):
+            while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.work_tokens:
                 packet_budget //= 2
                 packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
                 messages[1]["content"] = canonical(packet)
@@ -398,9 +402,8 @@ class Engine:
                 )
                 return
         session = f"{run_id}:candidate{cursor.get('candidate', 0)}"
-        integrated = bool(cursor.get("research_brief_ref"))
-        schema = SynthesisQuestion if integrated else QuestionDraft
-        proposed = await self.gateway.ask(run_id, session, "compose", "draft", schema, messages)
+        response = await self.gateway.ask(run_id, session, "compose", "draft", schema, messages)
+        proposed = response.draft if structured else response
         if integrated:
             selected = {sid for requirement in proposed.requirements for sid in requirement.evidence_steps}
             identities = material_identities(steps)
@@ -411,7 +414,7 @@ class Engine:
                 for unit in evidence_units(step, identities)
             }
             if len(materials) < 3 and len(proposed.aspects) >= 3:
-                proposed = await self.gateway.ask(
+                response = await self.gateway.ask(
                     run_id,
                     session,
                     "compose",
@@ -419,14 +422,26 @@ class Engine:
                     schema,
                     [
                         *messages,
-                        {"role": "assistant", "content": proposed.model_dump_json()},
+                        {"role": "assistant", "content": response.model_dump_json()},
                         {
                             "role": "user",
                             "content": f"Your selected evidence contains only {len(materials)} distinct material records. Recompose once around complementary information that really needs at least three observed materials. Change the information needs if necessary; do not merely add unused steps or relabel one paper as several aspects. Use only the actual evidence packet. If the packet genuinely cannot sustain this, preserve an honest simpler question rather than inventing facts.",
                         },
                     ],
                 )
+                proposed = response.draft if structured else response
         try:
+            if structured:
+                report = validate_evidence_graph(response, [s for s in steps if s["local_id"] in visible_evidence])
+                graph_payload = {**response.model_dump(), "validation": report}
+                artifact_id = self.store.artifact(run_id, "composition.evidence_graph", graph_payload)
+                self.store.event(
+                    run_id,
+                    "composition.evidence_graph",
+                    {"artifact_id": artifact_id, "content_ref": self.store.put(graph_payload), **report},
+                )
+                if not report["structurally_valid"]:
+                    raise ValueError("Invalid evidence graph: " + "; ".join(report["errors"]))
             if integrated:
                 hidden = {sid for req in proposed.requirements for sid in req.evidence_steps} - visible_evidence
                 if hidden:

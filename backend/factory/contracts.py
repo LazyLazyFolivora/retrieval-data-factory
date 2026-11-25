@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utcnow() -> str:
@@ -36,6 +36,13 @@ class RunRequest(Contract):
     translate: bool = True
     allow_delegation: bool = False
     research_mode: Literal["integrative", "open"] = "integrative"
+    composition_mode: Literal["direct", "evidence_graph"] = "direct"
+
+    @model_validator(mode="after")
+    def composition_requires_integration(self) -> RunRequest:
+        if self.composition_mode == "evidence_graph" and self.research_mode != "integrative":
+            raise ValueError("evidence_graph composition requires integrative research mode")
+        return self
 
 
 class ProductionRequest(Contract):

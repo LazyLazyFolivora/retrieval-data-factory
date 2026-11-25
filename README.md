@@ -86,6 +86,8 @@ npm run dev -- --host 0.0.0.0 --port 5173
 
 造题角色按预算接收实际观察，只能选择自己收到的证据；材料不足时允许保留较简单的问题，不能强凑方面。证据交接完整不代表语义推导可靠：最新小样本对照没有证明题目质量提升，具体失败归因、成本和限制见 [编排与模型能力诊断](docs/hallucination-diagnosis.md)。
 
+可选的证据依赖图出题实验通过 Web API 的 `composition_mode=evidence_graph` 启用，仅用于综合研究，默认仍为 `direct`。一次出题返回证据节点、依赖、缺口和题目；程序检查不等于语义证明。启用方法及冻结对照结果见 [证据依赖结构实验](docs/evidence-graph-pilot.md)。
+
 ## 模型上下文
 
 `context_window=131072` 表示单次输入与输出共享的总窗口。默认工作输入预算 48000、输出预留 8192、安全余量 4096。vLLM 的 `max_num_batched_tokens` 不是单次上下文上限。
