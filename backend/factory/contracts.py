@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -170,6 +172,51 @@ class Decision(Contract):
     actions: list[Action] = Field(default_factory=list, max_length=8)
     subtask: str = Field(default="", max_length=3000)
     evidence_step_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_step_whitespace(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or not isinstance(value.get("actions"), list):
+            return value
+        actions = value["actions"]
+        ids = [action.get("step_id") for action in actions if isinstance(action, dict)]
+        valid = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
+        used = {step_id for step_id in ids if isinstance(step_id, str) and valid.fullmatch(step_id)}
+        renamed: dict[str, str] = {}
+        for step_id in ids:
+            if not isinstance(step_id, str) or ids.count(step_id) != 1:
+                continue
+            candidate = re.sub(r"\s+", "_", step_id.strip())
+            if candidate != step_id and valid.fullmatch(candidate) and candidate not in used:
+                renamed[step_id] = candidate
+                used.add(candidate)
+        if not renamed:
+            return value
+
+        def references(item: Any) -> Any:
+            if isinstance(item, dict):
+                return {key: renamed.get(child, child) if key == "from_step" and isinstance(child, str)
+                        else references(child) for key, child in item.items()}
+            if isinstance(item, list):
+                return [references(child) for child in item]
+            return item
+
+        result = copy.deepcopy(value)
+        for action in result["actions"]:
+            if not isinstance(action, dict):
+                continue
+            step_id = action.get("step_id")
+            if isinstance(step_id, str):
+                action["step_id"] = renamed.get(step_id, step_id)
+            if isinstance(action.get("depends_on"), list):
+                action["depends_on"] = [renamed.get(item, item) if isinstance(item, str) else item
+                                        for item in action["depends_on"]]
+            action["semantic_args"] = references(action.get("semantic_args", {}))
+            action["condition"] = references(action.get("condition"))
+        if isinstance(result.get("evidence_step_ids"), list):
+            result["evidence_step_ids"] = [renamed.get(item, item) if isinstance(item, str) else item
+                                           for item in result["evidence_step_ids"]]
+        return result
 
     @field_validator("actions")
     @classmethod

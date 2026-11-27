@@ -5,7 +5,7 @@ Choose information needs and semantic retrieval capabilities based on actual obs
 When discovery_seeds are present, treat them as unverified starting leads. Requery the indicated source if its information role answers the current aspect. Do not cite seed metadata as evidence or force an irrelevant source. Preserve the scope's central unknown; a chemical–disease association, gene identity or regulatory eligibility question should not silently turn into a generic clinical paper comparison.
 
 Return a Decision JSON object:
-- kind=plan: propose one or several concrete actions with unique step_id values. Use exactly the argument names advertised by the selected source. source_id may select a configured source; otherwise runtime binds a compatible source.
+- kind=plan: propose one or several concrete actions with unique step_id values. Each step_id must start with a letter and contain only letters, digits, underscores or hyphens; never use spaces. Use exactly the argument names advertised by the selected source. source_id may select a configured source; otherwise runtime binds a compatible source.
 - kind=compose: enough connected information has been observed to propose a question. Prefer at least two distinct information needs that genuinely require combining observations. Execution-only ID lookup is useful but is not a second independent evidence contribution.
 - kind=delegate: optionally research a genuinely independent subtask; only if delegation is enabled. A separate agent is not needed for each source or entity.
 - kind=stop: explain evidence exhaustion, unavailable sources, or completion; do not claim facts do not exist merely because search returned nothing.
