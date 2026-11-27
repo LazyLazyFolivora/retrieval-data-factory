@@ -270,6 +270,46 @@ class TrajectoryAudit(Contract):
     integration_coherent: bool = False
     integration_explanation: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def place_root_citations(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "citations" not in value:
+            return value
+        citations = value["citations"]
+        rows = value.get("grounding")
+        if not isinstance(citations, list) or not isinstance(rows, list):
+            return value
+        result = {key: item for key, item in value.items() if key != "citations"}
+        result["grounding"] = [dict(row) if isinstance(row, dict) else row for row in rows]
+        unresolved = False
+        for citation in citations:
+            if not isinstance(citation, dict):
+                unresolved = True
+                continue
+            requirement_id = citation.get("requirement_id")
+            candidates = [row for row in result["grounding"] if isinstance(row, dict) and (
+                row.get("requirement_id") == requirement_id if requirement_id else
+                any(citation.get("step_id") in support for support in (
+                    row.get("support_sets") if isinstance(row.get("support_sets"), list) else []
+                ) if isinstance(support, list))
+            )]
+            if len(candidates) != 1 and not requirement_id and len(result["grounding"]) == 1:
+                candidates = [result["grounding"][0]]
+            if len(candidates) != 1 or not isinstance(candidates[0], dict):
+                unresolved = True
+                continue
+            placed = {key: item for key, item in citation.items() if key != "requirement_id"}
+            if candidates[0].get("citations") is None:
+                candidates[0]["citations"] = []
+            if not isinstance(candidates[0]["citations"], list):
+                candidates[0]["citations"] = []
+                unresolved = True
+            candidates[0]["citations"].append(placed)
+        if unresolved:
+            result["sufficient"] = False
+            result["note"] = (str(result.get("note", "")) + " Unassigned top-level citations require review.").strip()
+        return result
+
 
 class AnswerReview(Contract):
     quality: Literal["evidence_consistent", "needs_review"]
