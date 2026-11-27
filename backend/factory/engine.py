@@ -340,19 +340,6 @@ class Engine:
                 run_id, "registry.snapshot", {"registry_ref": key, "source_ids": [s["source_id"] for s in catalog]}
             )
             cursor = self.cursor(run_id)
-        if cursor.get("candidate", 0) >= request.budget.max_candidates:
-            attempted = cursor["candidate"]
-            completed = self.target_progress(run_id)
-            self.write(
-                run_id,
-                status="completed_with_gaps",
-                error=(
-                    f"候选问题尝试上限已用尽（{attempted}/{request.budget.max_candidates} 次，"
-                    f"max_candidates）；目标题目 {completed}/{request.target_count} 道。"
-                    "可在任务详情的「调整恢复预算」中提高「候选数」后恢复。"
-                ),
-            )
-            return
         agenda = None
         if request.research_mode == "integrative":
             agenda = await self.prepare_agenda(run_id)
@@ -919,15 +906,14 @@ class Engine:
             "validation",
         )
         current_variant = cursor.get("variant", 0)
-        remaining_calls = self.request(run_id).budget.max_model_calls - self.store.usage(run_id)["model_calls"]
         handoff = validation.get("handoff", {})
-        if strategy and not cursor.get("composition_revision") and remaining_calls >= 3 and handoff.get("status") == "assessed" and not handoff.get("eligible"):
+        if strategy and not cursor.get("composition_revision") and handoff.get("status") == "assessed" and not handoff.get("eligible"):
             artifact = self.store.artifact(run_id, "candidate.before_repair", {"draft": draft.model_dump(), "blueprint": self.store.get(cursor["blueprint_ref"]), "variant": variant_payload})
             self.store.event(run_id, "composition.repair_requested", {"artifact_id": artifact, "issues": handoff["issues"]})
             self.change(run_id, "compose", composition_revision=1, composition_original_artifact=artifact,
                         composition_feedback={"question": draft.question, "issues": handoff["issues"]})
             return
-        if current_variant < len(self.draft(run_id).alternative_plans) and remaining_calls >= 4:
+        if current_variant < len(self.draft(run_id).alternative_plans):
             self.change(run_id, "replay", variant=current_variant + 1, replay_index=0, variant_refs=refs)
         else:
             self.change(run_id, "review", variant_refs=refs)

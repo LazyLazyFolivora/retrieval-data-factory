@@ -20,11 +20,11 @@ class Contract(BaseModel):
 
 
 class Budget(Contract):
-    max_model_calls: int = Field(default=28, ge=4, le=500)
-    max_tool_calls: int = Field(default=32, ge=2, le=1000)
+    max_model_calls: int | None = None
+    max_tool_calls: int | None = None
     max_total_tokens: int | None = None
-    max_seconds: int = Field(default=1200, ge=30, le=86400)
-    max_candidates: int = Field(default=6, ge=1, le=200)
+    max_seconds: int | None = None
+    max_candidates: int | None = None
 
 
 StrategyName = Literal["relation_discovery", "bridge_investigation", "comparative_investigation", "evidence_applicability"]
@@ -73,12 +73,7 @@ class ProductionRequest(Contract):
     consecutive_empty_limit: int = Field(default=8, ge=2, le=100)
     translate: bool = True
     allowed_strategies: list[StrategyName] = Field(default_factory=list, max_length=4)
-    budget: Budget = Field(
-        default_factory=lambda: Budget(
-            max_model_calls=250, max_tool_calls=400, max_total_tokens=None, max_seconds=7200,
-            max_candidates=30,
-        )
-    )
+    budget: Budget = Field(default_factory=Budget)
 
     @model_validator(mode="after")
     def dependency_mode_uses_general_orchestration(self) -> ProductionRequest:

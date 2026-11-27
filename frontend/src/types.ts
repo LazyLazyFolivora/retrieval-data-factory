@@ -2,11 +2,11 @@ export type StrategyName = 'relation_discovery' | 'bridge_investigation' | 'comp
 export type OrchestrationMode = 'general' | 'identity_evidence' | 'auto' | StrategyName
 export interface Strategy { strategy_id:StrategyName; label:string; purpose:string; structure:string; available:boolean; graph_operations:string[] }
 export interface Budget {
-  max_model_calls: number
-  max_tool_calls: number
+  max_model_calls: number | null
+  max_tool_calls: number | null
   max_total_tokens: number | null
-  max_seconds: number
-  max_candidates: number
+  max_seconds: number | null
+  max_candidates: number | null
 }
 export interface ProductionRequest {
   allowed_strategies?:StrategyName[]

@@ -25,7 +25,7 @@ from .synthesis import is_integrative
 from .training_handoff import task_variant_key
 
 ACTIVE = {"queued", "running", "pausing", "paused"}
-PLANNER_BUDGET = Budget(max_model_calls=4, max_tool_calls=4, max_total_tokens=None, max_seconds=600, max_candidates=1)
+PLANNER_BUDGET = Budget()
 DISCOVERY_SOURCES = ("primekg", "ctd", "hgnc", "ncbi_gene", "fda_labels", "fda_approvals", "pubmed", "web")
 
 

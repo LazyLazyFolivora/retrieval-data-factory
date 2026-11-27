@@ -10,7 +10,7 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from .contracts import Decision, RunRequest, uid
+from .contracts import Decision, uid
 from .settings import ModelSettings
 from .store import LeaseLost, Store, canonical, digest
 
@@ -85,14 +85,6 @@ class Gateway:
         if self.owner:
             self.store.assert_lease(run_id, self.owner)
         run = self.store.run(run_id)
-        request = RunRequest.model_validate(run["request"])
-        usage = self.store.usage(run_id)
-        if next_model and usage["model_calls"] >= request.budget.max_model_calls:
-            raise BudgetExceeded("Model call budget reached")
-        if next_tool and usage["tool_calls"] >= request.budget.max_tool_calls:
-            raise BudgetExceeded("Tool call budget reached")
-        if run["stats"].get("active_seconds", 0) >= request.budget.max_seconds:
-            raise BudgetExceeded("Active research time budget reached")
         if run["pause_requested"]:
             raise BudgetExceeded("Pause requested")
 
