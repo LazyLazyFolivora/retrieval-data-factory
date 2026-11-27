@@ -1,0 +1,49 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+config.local.json
+config.*.local.json
+
+# Python and frontend build output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Runtime data, exports and local reports
+workspace/
+artifacts/
+data/*
+!data/topic-pools/
+data/topic-pools/*
+!data/topic-pools/biomedical-1000-part-*.jsonl
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.db
+*.dump
+*.log
+*.pid
+*.zip
+*.parquet
+*.jsonl
+!data/topic-pools/biomedical-1000-part-*.jsonl
+
+# Local test and experiment files; never publish these
+tests/
+frontend/e2e/
+frontend/playwright.config.ts
+frontend/playwright-report/
+frontend/test-results/
+pytest.ini
+ruff.toml
+scripts/
+backend/factory/evaluate_composition.py

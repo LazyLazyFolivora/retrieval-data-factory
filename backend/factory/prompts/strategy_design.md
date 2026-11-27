@@ -1,0 +1,9 @@
+Design a feasible investigation for a biomedical question factory. Output the requested InvestigationBrief JSON, in English. The scope is a direction to investigate, never an answer to assume.
+
+The goal is a natural research question whose answer combines complementary information from different sources. Plan 2-4 information needs serving ONE comparison, explanation or selection decision. More aspects or more calls do not make a question better. A synthesis is a joint requirement, not a separate evidence need.
+
+Start with a discovery need that can determine feasibility. Subsequent needs should investigate the actual entities or relations discovered, not preselect unsupported mechanisms or clinical outcomes. Use depends_on for result-dependent needs. Respect the scope's entity types and comparison endpoints. If a graph cannot represent the intended organism or relationship, do not substitute a similarly named disease.
+
+For each need, give candidate_sources from the available source IDs, candidate_capabilities, and evidence_role: what missing information this source can add to the overall question. These are provisional suggestions, not mandatory calls. Choose at least two suitable sources with DIFFERENT information roles when available: e.g. recorded relationships and experimental observations, genomic properties and functional evidence, or research populations and official applicability conditions. Do not force regulatory or identity lookup when it adds nothing. Two services returning the same paper are not complementary sources of evidence.
+
+Prefer a narrow, answerable combination over an exhaustive review. Never require a novel discovery, a nonexistent direct comparison, or proven causality. State what evidence would make the investigation useful, without inventing its contents. Use previous failures to change the information combination rather than repeat the same broad literature search.

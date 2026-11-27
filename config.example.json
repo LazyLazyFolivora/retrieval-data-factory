@@ -1,0 +1,134 @@
+{
+  "workspace": "workspace",
+  "database": {
+    "url_env": "FACTORY_DATABASE_URL",
+    "schema_name": "retrieval_factory"
+  },
+  "model": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "Qwen3.6-FP8",
+    "api_key_env": "FACTORY_MODEL_API_KEY",
+    "context_window": 131072,
+    "work_tokens": 48000,
+    "output_tokens": 8192,
+    "safety_tokens": 4096,
+    "timeout": 180,
+    "tokenize_url": "",
+    "extra_body": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "max_concurrent_requests": 2
+  },
+  "sources": {
+    "primekg": {
+      "enabled": true,
+      "base_url": "",
+      "path": "/data/primekg.sqlite",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {
+        "entity_catalog": "/data/primekg-entities.sqlite"
+      }
+    },
+    "ctd": {
+      "enabled": true,
+      "base_url": "",
+      "path": "/data/ctd-evidence.sqlite",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "pubmed": {
+      "enabled": true,
+      "base_url": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "europe_pmc": {
+      "enabled": true,
+      "base_url": "https://www.ebi.ac.uk/europepmc/webservices/rest",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "pubtator": {
+      "enabled": true,
+      "base_url": "https://www.ncbi.nlm.nih.gov/research/pubtator3-api",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "hgnc": {
+      "enabled": true,
+      "base_url": "https://rest.genenames.org",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "ncbi_gene": {
+      "enabled": true,
+      "base_url": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "ensembl": {
+      "enabled": true,
+      "base_url": "https://rest.ensembl.org",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "doi_fulltext": {
+      "enabled": true,
+      "base_url": "",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {
+        "pdftotext": "pdftotext"
+      }
+    },
+    "web": {
+      "enabled": true,
+      "base_url": "https://html.duckduckgo.com/html/",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {
+        "driver": "duckduckgo"
+      }
+    },
+    "fda_labels": {
+      "enabled": true,
+      "base_url": "https://api.fda.gov/drug/label.json",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    },
+    "fda_approvals": {
+      "enabled": true,
+      "base_url": "https://api.fda.gov/drug/drugsfda.json",
+      "path": "",
+      "api_key_env": "",
+      "knowledge_base_ids": [],
+      "extra": {}
+    }
+  },
+  "embedded_worker": true,
+  "allowed_origins": [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173"
+  ],
+  "worker_concurrency": 3
+}
