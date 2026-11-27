@@ -16,6 +16,7 @@ from ..store import Store, digest
 from .base import SourceError, Transport
 from .external import doi_fulltext, europe_pmc, pubmed, pubtator, structured, web
 from .graph import GraphSource, ctd_lookup, graph_relations
+from .tavily import keys as tavily_keys
 
 CAPABILITY_NEEDS = {
     "graph.resolve": ["entity_disambiguation", "identifier_resolution"],
@@ -43,7 +44,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "channel": "graph",
         "description": "Local biomedical association graph. Resolve names before ID-based operations. Associations alone do not establish causality.",
         "ops": {
-            "graph.resolve": ("resolve", {"name": "Known entity name or native ID", "limit": "candidate limit"}),
+            "graph.resolve": ("resolve", {"name": "Known entity name or native ID; returns candidates[*].entity_ref", "limit": "candidate limit"}),
             "graph.neighbors": (
                 "neighbors",
                 {
@@ -111,8 +112,8 @@ PROFILES: dict[str, dict[str, Any]] = {
                     "sort": "relevance or pub_date",
                 },
             ),
-            "external.records.lookup": ("fetch", {"id": "known PMID"}),
-            "external.documents.read": ("fetch", {"id": "known PMID; returns abstract, not full text"}),
+            "external.records.lookup": ("lookup", {"id": "known PMID"}),
+            "external.documents.read": ("read", {"id": "known PMID; returns one abstract, not full text; no limit or offset"}),
             "external.references.expand": ("links", {"id": "known PMID", "limit": "linked record limit"}),
         },
     },
@@ -123,11 +124,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "ops": {
             "external.documents.search": (
                 "search",
-                {"query": "Europe PMC query, date/field syntax supported", "limit": "result limit"},
+                {"query": "Europe PMC query, date/field syntax supported", "sort": "relevance, pub_date or cited", "limit": "result limit"},
             ),
             "external.documents.read": (
                 "read",
-                {"id": "known PMCID or PMID", "offset": "paragraph offset", "limit": "up to 12 paragraphs"},
+                {"id": "known PMCID or PMID with an accessible PMCID; full text only", "offset": "paragraph offset", "limit": "up to 12 paragraphs"},
             ),
         },
     },
@@ -233,12 +234,12 @@ PROFILES: dict[str, dict[str, Any]] = {
     "fda_approvals": {
         "label": "Drugs@FDA",
         "channel": "external",
-        "description": "Drug applications, products and submissions in the FDA approval dataset, distinct from labels.",
+        "description": "Drug applications, products and submissions. Search by a known generic/ingredient or brand drug name, not a disease; records may be historical.",
         "ops": {
             "external.records.search": (
                 "search",
                 {
-                    "query": "brand name",
+                    "query": "known generic/ingredient or brand drug name; disease-only terms do not search indications",
                     "search": "optional explicit openFDA query",
                     "limit": "record limit",
                     "offset": "page offset",
@@ -306,20 +307,27 @@ def resolve_refs(value: Any, results: dict[str, Any]) -> Any:
 
 
 class Registry:
-    def __init__(self, settings: Settings, store: Store, client: httpx.AsyncClient, owner: str | None = None):
+    def __init__(
+        self, settings: Settings, store: Store, client: httpx.AsyncClient,
+        owner: str | None = None, proxy_client: httpx.AsyncClient | None = None,
+    ):
         self.settings, self.store, self.client = settings, store, client
         self.owner = owner
+        self.proxy_client = proxy_client
 
     def catalog(self, source_ids: list[str] | None = None) -> list[dict[str, Any]]:
         result = []
         for source_id, profile in PROFILES.items():
             config = self.settings.sources.get(source_id)
             enabled = bool(config and config.enabled)
-            reason = ""
-            if source_id in {"primekg", "ctd", "doi_fulltext"} and config and not Path(config.path).is_file():
+            reason = str(config.extra.get("disabled_reason", "Disabled in configuration")) if config and not enabled else ""
+            if enabled and source_id in {"primekg", "ctd", "doi_fulltext"} and config and not Path(config.path).is_file():
                 reason = "Configure an existing read-only database or executable path"
-            elif config and not config.base_url and source_id not in {"primekg", "ctd", "doi_fulltext"}:
+            elif enabled and config and not config.base_url and source_id not in {"primekg", "ctd", "doi_fulltext"}:
                 reason = "Configure the service endpoint"
+            elif enabled and source_id == "web" and config and config.extra.get("driver") == "tavily":
+                if not tavily_keys(config):
+                    reason = "Set TAVILY_API_KEYS or TAVILY_API_KEY in the project .env and restart the backend"
             configured = enabled and not reason
             source_schema = {}
             if source_id == "primekg" and configured and config:
@@ -344,7 +352,7 @@ class Registry:
             if source_ids and source_id not in source_ids:
                 continue
             version: dict[str, Any] = {
-                "adapter": "rdf-2" if source_id == "pubmed" else "rdf-1",
+                "adapter": "rdf-3" if source_id == "pubmed" else "rdf-2" if source_id == "europe_pmc" else "rdf-1",
                 "endpoint": config.base_url if config else "",
             }
             if config and config.path and Path(config.path).is_file():
@@ -428,7 +436,9 @@ class Registry:
             "depends_on": action.depends_on,
         }
         guard = (lambda: self.store.assert_lease(run_id, self.owner)) if self.owner else None
-        transport = Transport(self.client, self.store, run_id, execution_id, guard)
+        client = (self.proxy_client if self.proxy_client and source_id in self.settings.source_proxy_sources
+                  else self.client)
+        transport = Transport(client, self.store, run_id, execution_id, guard)
         call_id = execution_id + ":logical"
         previous_call = self.store.call(call_id)
         if previous_call and previous_call["status"] not in {"succeeded", "empty", "unavailable", "failed"}:
@@ -522,7 +532,7 @@ class Registry:
                     "source_id": source_id,
                     "capability_id": action.capability_id,
                     "operation": operation,
-                    "adapter_version": "rdf-2" if source_id == "pubmed" else "rdf-1",
+                    "adapter_version": "rdf-3" if source_id == "pubmed" else "rdf-2" if source_id == "europe_pmc" else "rdf-1",
                 },
             )
             signature = digest(

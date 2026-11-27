@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -9,11 +10,34 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from .contracts import RunRequest, uid
+from .contracts import Decision, RunRequest, uid
 from .settings import ModelSettings
 from .store import LeaseLost, Store, canonical, digest
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def recover_complete_plan_prefix(schema: type[T], content: str) -> tuple[T, int] | None:
+    """Keep complete leading actions when a plan ends in non-object fragments."""
+    if not issubclass(schema, Decision):
+        return None
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("kind") != "plan":
+        return None
+    actions = payload.get("actions")
+    if not isinstance(actions, list):
+        return None
+    prefix = next((index for index, action in enumerate(actions) if not isinstance(action, dict)), len(actions))
+    if prefix == 0 or prefix == len(actions) or not all(isinstance(action, str) for action in actions[prefix:]):
+        return None
+    try:
+        result = schema.model_validate({**payload, "actions": actions[:prefix]})
+    except ValidationError:
+        return None
+    return result, len(actions) - prefix
 
 
 class BudgetExceeded(RuntimeError):
@@ -67,8 +91,6 @@ class Gateway:
             raise BudgetExceeded("Model call budget reached")
         if next_tool and usage["tool_calls"] >= request.budget.max_tool_calls:
             raise BudgetExceeded("Tool call budget reached")
-        if usage["total_tokens"] + usage["estimated_tokens"] >= request.budget.max_total_tokens:
-            raise BudgetExceeded("Total token budget reached")
         if run["stats"].get("active_seconds", 0) >= request.budget.max_seconds:
             raise BudgetExceeded("Active research time budget reached")
         if run["pause_requested"]:
@@ -129,10 +151,10 @@ class Gateway:
             raise ModelFailure("Previous model call was " + previous["status"] + "; a new explicit attempt is required")
         async with self._lock, self.capacity(run_id):
             self.check_budget(run_id, next_model=True)
-            budget = min(output_tokens or self.config.output_tokens, self.config.output_tokens)
             tokens, counter = await self.count(request_messages)
             self.check_budget(run_id, next_model=True)
-            if tokens + budget + self.config.safety_tokens > self.config.context_window:
+            budget = self.config.context_window - tokens - self.config.safety_tokens
+            if budget < max(output_tokens or 0, self.config.output_tokens):
                 raise ModelFailure("Context budget exceeded before model request")
             context_id = self.store.context(
                 run_id,
@@ -232,6 +254,38 @@ class Gateway:
                 )
                 return result
             except (ValidationError, ValueError) as exc:
+                recovered = recover_complete_plan_prefix(schema, content) if not repair else None
+                if recovered:
+                    result, dropped = recovered
+                    self.store.finish_call(
+                        call_id,
+                        "succeeded",
+                        {
+                            "content": content,
+                            "parsed": result.model_dump(),
+                            "context_id": context_id,
+                            "contract_recovery": {"dropped_trailing_fragments": dropped},
+                        },
+                        usage=usage,
+                    )
+                    self.store.event(
+                        run_id,
+                        "model.completed",
+                        {
+                            "role": role,
+                            "call_id": call_id,
+                            "context_id": context_id,
+                            "output_ref": self.store.put(result.model_dump()),
+                            "usage": usage,
+                            "contract_recovered": True,
+                        },
+                        role,
+                    )
+                    self.store.event(
+                        run_id, "model.contract_recovered",
+                        {"role": role, "call_id": call_id, "dropped_trailing_fragments": dropped}, role,
+                    )
+                    return result
                 self.store.finish_call(call_id, "failed", {"content": content}, error=str(exc)[:2500], usage=usage)
                 failure = str(exc)[:2200]
             except asyncio.CancelledError:

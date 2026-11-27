@@ -9,7 +9,6 @@
     "model": "Qwen3.6-FP8",
     "api_key_env": "FACTORY_MODEL_API_KEY",
     "context_window": 131072,
-    "work_tokens": 48000,
     "output_tokens": 8192,
     "safety_tokens": 4096,
     "timeout": 180,

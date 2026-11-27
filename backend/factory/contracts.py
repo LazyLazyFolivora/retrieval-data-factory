@@ -22,7 +22,7 @@ class Contract(BaseModel):
 class Budget(Contract):
     max_model_calls: int = Field(default=28, ge=4, le=500)
     max_tool_calls: int = Field(default=32, ge=2, le=1000)
-    max_total_tokens: int = Field(default=350000, ge=2000, le=20000000)
+    max_total_tokens: int | None = None
     max_seconds: int = Field(default=1200, ge=30, le=86400)
     max_candidates: int = Field(default=6, ge=1, le=200)
 
@@ -33,6 +33,7 @@ OrchestrationMode = Literal["general", "identity_evidence", "auto", "relation_di
 
 class RunRequest(Contract):
     research_scope: str = Field(min_length=3, max_length=10000)
+    discovery_seeds: list[dict[str, str]] = Field(default_factory=list, max_length=4)
     target_count: int = Field(default=3, ge=1, le=10000)
     source_ids: list[str] = Field(default_factory=list)
     time_range: str = Field(default="", max_length=120)
@@ -40,7 +41,8 @@ class RunRequest(Contract):
     translate: bool = True
     allow_delegation: bool = False
     research_mode: Literal["integrative", "open"] = "integrative"
-    composition_mode: Literal["direct", "evidence_graph", "attribution_first"] = "direct"
+    target_basis: Literal["integrative", "usable"] = "integrative"
+    composition_mode: Literal["direct", "evidence_graph", "attribution_first", "dependency_first"] = "direct"
     orchestration_mode: OrchestrationMode = "general"
 
     @model_validator(mode="after")
@@ -59,19 +61,32 @@ class ProductionRequest(Contract):
         max_length=3000,
     )
     source_ids: list[str] = Field(default_factory=list)
+    discovery_source_ids: list[str] = Field(default_factory=list)
+    topic_source: Literal["imported", "agent"] = "imported"
+    composition_mode: Literal["direct", "dependency_first"] = "direct"
     concurrency: int = Field(default=2, ge=1, le=8)
     scope_batch_size: int = Field(default=4, ge=1, le=8)
-    target_per_scope: int = Field(default=1, ge=1, le=20)
-    daily_token_budget: int = Field(default=5000000, ge=200000, le=1000000000)
+    target_per_scope: int = Field(default=10, ge=1, le=100)
+    target_total: int | None = Field(default=None, ge=1, le=1000000)
+    daily_token_budget: int | None = None
     max_scopes: int = Field(default=0, ge=0, le=1000000)
     consecutive_empty_limit: int = Field(default=8, ge=2, le=100)
     translate: bool = True
     allowed_strategies: list[StrategyName] = Field(default_factory=list, max_length=4)
     budget: Budget = Field(
         default_factory=lambda: Budget(
-            max_model_calls=48, max_tool_calls=70, max_total_tokens=800000, max_seconds=2400, max_candidates=3
+            max_model_calls=250, max_tool_calls=400, max_total_tokens=None, max_seconds=7200,
+            max_candidates=30,
         )
     )
+
+    @model_validator(mode="after")
+    def dependency_mode_uses_general_orchestration(self) -> ProductionRequest:
+        if not set(self.discovery_source_ids) <= set(self.source_ids):
+            raise ValueError("Discovery sources must be included in research sources")
+        if self.composition_mode != "direct" and self.allowed_strategies:
+            raise ValueError("Dependency composition requires general orchestration")
+        return self
 
 
 class ProposedScope(Contract):
@@ -79,10 +94,29 @@ class ProposedScope(Contract):
     field: str = Field(min_length=3, max_length=120)
     rationale: str = Field(min_length=10, max_length=1000)
     strategy_id: StrategyName | None = None
+    seed_refs: list[str] = Field(default_factory=list, max_length=4)
 
 
 class ScopeBatch(Contract):
     scopes: list[ProposedScope] = Field(min_length=1, max_length=8)
+
+
+class ScopeImport(Contract):
+    scopes: list[ProposedScope] = Field(min_length=1, max_length=500)
+
+
+class ImportedProduction(Contract):
+    config: ProductionRequest
+    scopes: list[ProposedScope] = Field(min_length=1, max_length=500)
+
+
+class DiscoveryQuery(Contract):
+    source_id: Literal["pubmed", "web", "primekg", "ctd", "hgnc", "ncbi_gene", "fda_labels", "fda_approvals"]
+    query: str = Field(min_length=2, max_length=300)
+
+
+class DiscoveryPlan(Contract):
+    searches: list[DiscoveryQuery] = Field(min_length=1, max_length=2)
 
 
 class Condition(Contract):
@@ -100,6 +134,17 @@ class Action(Contract):
     depends_on: list[str] = Field(default_factory=list)
     condition: Condition | None = None
     information_need: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def canonicalize_read_action(self) -> Action:
+        if self.capability_id == "external.documents.fetch":
+            self.capability_id = "external.documents.read"
+        if self.source_id in {"fda_labels", "fda_approvals"} and self.capability_id == "external.documents.read" and "id" in self.semantic_args:
+            self.capability_id = "external.records.lookup"
+        if self.source_id in {"pubmed", "fda_labels", "fda_approvals"} and self.capability_id in {"external.documents.read", "external.records.lookup"}:
+            if "offset" not in self.semantic_args or self.semantic_args["offset"] == 0 or self.semantic_args["offset"] == "0":
+                self.semantic_args = {key: value for key, value in self.semantic_args.items() if key not in {"limit", "offset"}}
+        return self
 
     @field_validator("semantic_args")
     @classmethod
@@ -148,7 +193,7 @@ class ResearchAspect(Contract):
 class ResearchBrief(Contract):
     focus: str = Field(min_length=10, max_length=1500)
     integration_goal: str = Field(min_length=10, max_length=1500)
-    aspects: list[ResearchAspect] = Field(min_length=3, max_length=4)
+    aspects: list[ResearchAspect] = Field(min_length=2, max_length=4)
 
     @field_validator("aspects")
     @classmethod
@@ -168,7 +213,7 @@ class Requirement(Contract):
 
 class EvidenceQuestion(Contract):
     question: str = Field(min_length=15, max_length=12000)
-    reference_answer: str = Field(min_length=3, max_length=20000)
+    reference_answer: str = Field(default="", max_length=20000)
     public_context: dict[str, Any] = Field(default_factory=dict)
     task_type: Literal["chain", "filter", "comparison", "branch_merge", "evidence_synthesis", "temporal"]
     requirements: list[Requirement] = Field(min_length=1, max_length=12)
@@ -250,5 +295,15 @@ class ExportRequest(Contract):
     languages: list[Literal["en", "zh"]] = Field(default_factory=lambda: ["en", "zh"])
     include_evidence: bool = True
     integrative_only: bool = False
-    training_purpose: Literal["all", "planner", "answer"] = "all"
+    training_purpose: Literal["all", "planner_reference", "planner_minimal", "planner", "planner_weak", "answer"] = "all"
     include_task_variants: bool = False
+
+    @model_validator(mode="after")
+    def canonical_minimal_planner_export(self) -> ExportRequest:
+        if self.training_purpose == "planner_minimal":
+            self.collections = ["core", "incidental"]
+            self.languages = ["en"]
+            self.include_evidence = False
+            self.include_task_variants = False
+            self.integrative_only = False
+        return self

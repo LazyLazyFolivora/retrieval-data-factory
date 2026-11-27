@@ -4,23 +4,26 @@ export interface Strategy { strategy_id:StrategyName; label:string; purpose:stri
 export interface Budget {
   max_model_calls: number
   max_tool_calls: number
-  max_total_tokens: number
+  max_total_tokens: number | null
   max_seconds: number
   max_candidates: number
 }
 export interface ProductionRequest {
   allowed_strategies?:StrategyName[]
+  composition_mode?:'direct'|'dependency_first'
+  topic_source:'imported'|'agent'
   domain:string; source_ids:string[]; concurrency:number; scope_batch_size:number
-  target_per_scope:number; daily_token_budget:number; max_scopes:number
+  target_per_scope:number; target_total?:number|null; daily_token_budget:number|null; max_scopes:number
   consecutive_empty_limit:number; translate:boolean; budget:Budget
 }
 export interface Production {
   id:string; config:ProductionRequest; status:string; error:string|null
   created:string; updated:string; model_concurrency:number; worker_slots:number
-  counts:{dispatched_scopes:number;active_scopes:number;finished_scopes:number;productive_scopes:number;integrative:number;core:number;auxiliary:number;pending_scopes:number;last_hour_integrative:number}
+  counts:{dispatched_scopes:number;active_scopes:number;finished_scopes:number;productive_scopes:number;usable:number;trainable:number;integrative:number;core:number;incidental:number;auxiliary:number;pending_scopes:number;last_hour_usable:number;last_hour_integrative:number}
   usage:{total_tokens:number;today_tokens:number;today_estimated_tokens:number;reserved_tokens:number;budget_day:string;model_calls:number;tool_calls:number}
   strategy_coverage?:{strategy_id:string;attempts:number;failed:number;active:number;target_samples:number;total_tokens:number}[]
-  jobs:{strategy_id?:string;run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{integrative:number;core:number;auxiliary:number}|null}[]
+  scopes?:{id:string;research_scope:string;field:string;rationale:string;seed_refs?:string[];origin?:string;created:string;run_id:string|null}[]
+  jobs:{strategy_id?:string;run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{usable:number;trainable:number;integrative:number;core:number;incidental:number;auxiliary:number}|null}[]
 }
 export interface RunRequest {
   research_scope: string
@@ -31,6 +34,8 @@ export interface RunRequest {
   translate: boolean
   allow_delegation: boolean
   research_mode: 'integrative' | 'open'
+  target_basis?: 'integrative' | 'usable'
+  composition_mode?:'direct'|'evidence_graph'|'attribution_first'|'dependency_first'
   orchestration_mode?: OrchestrationMode
 }
 export interface ResearchAspect { aspect_id:string; label:string; inquiry:string; role?:string; depends_on?:string[]; entities?:string[]; candidate_capabilities?:string[] }
@@ -51,6 +56,7 @@ export interface Run {
   status: string
   phase: string
   request: RunRequest
+  cursor?: { candidate?: number }
   stats: Record<string, number>
   usage?: Record<string, number>
   counts?: Record<string, number>
@@ -175,6 +181,6 @@ export interface Settings {
   workspace: string
   embedded_worker: boolean
   allowed_origins: string[]
-  model: { base_url: string; model: string; api_key_env: string; context_window: number; work_tokens: number; output_tokens: number; safety_tokens: number; timeout: number; tokenize_url: string; extra_body: Record<string, unknown> }
+  model: { base_url: string; model: string; api_key_env: string; context_window: number; output_tokens: number; safety_tokens: number; timeout: number; tokenize_url: string; extra_body: Record<string, unknown> }
   sources: Record<string, SourceConfig>
 }

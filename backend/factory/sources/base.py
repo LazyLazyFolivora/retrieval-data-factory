@@ -48,6 +48,7 @@ class Transport:
         self.client, self.store, self.run_id = client, store, run_id
         self.execution_id = execution_id
         self.count = 0
+        self.max_requests = 12
         self.raw_refs: list[str] = []
         self.guard = guard
 
@@ -67,7 +68,7 @@ class Transport:
         if self.guard:
             self.guard()
         self.count += 1
-        if self.count > 12:
+        if self.count > self.max_requests:
             raise SourceError("Source exceeded physical request limit")
         call_id = f"{self.execution_id}:http:{self.count}"
         safe_params = {k: "[REDACTED]" if sensitive_key(k) else v for k, v in (params or {}).items()}
@@ -76,6 +77,7 @@ class Transport:
             for key, value in [*(params or {}).items(), *parse_qsl(urlparse(url).query), *(headers or {}).items()]
             if sensitive_key(key) and value
         ]
+        secrets.extend(value[7:] for value in secrets if value.startswith("Bearer ") and len(value) > 15)
 
         def redact(text: str) -> str:
             for secret in secrets:
@@ -110,7 +112,7 @@ class Transport:
                     raise SourceError("Redirect returned; use the canonical source URL", "unavailable")
                 if response.status_code == 404:
                     raise SourceError("Source record not found", "empty")
-                if response.status_code in {401, 403, 429, 503}:
+                if response.status_code in {401, 403, 429, 432, 433, 503}:
                     raise SourceError(f"Source unavailable (HTTP {response.status_code})", "unavailable")
                 response.raise_for_status()
                 chunks, size = [], 0

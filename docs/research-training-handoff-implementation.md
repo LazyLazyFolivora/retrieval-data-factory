@@ -18,7 +18,9 @@
 
 ## 导出与界面
 
-导出增加 `training_purpose`：`all`、`planner`、`answer`。`all` 是研究资料导出；只有显式资格通过的样本进入相应训练用途导出。
+导出增加 `training_purpose`：`all`、`planner_reference`、`planner`、`planner_weak`、`answer`。`all` 是研究资料导出；只有显式资格通过的样本进入相应训练用途导出。`planner_reference` 允许证据足够、参数可见且回放成功的单步或多步轨迹，不以来源数或综合方面数为硬门槛；`planner` 和 `planner_weak` 保留为较窄的分析切片。
+
+每条训练状态保留实际动作 `target`，并附 `acceptable_next_actions`：已知参考计划中依赖已满足的动作都可作为下一步。它不声称列尽了所有可能的好动作。停止动作仅在可回答的参考轨迹末尾标注。`scripts/train_planner_baseline.py` 可用 `--reference` 读取核心和单步 JSONL 两个文件；输入仍只含公开题目与此前可见返回。
 
 默认合并具有相同规范化信息要求、实际路线、公开上下文的表达变体。材料组只用于数据切分，不能据此删掉使用同一论文回答的不同问题。`include_task_variants=true` 可以保留变体；权重在同一语言、同一任务内归一。中英文仍不算独立任务。
 

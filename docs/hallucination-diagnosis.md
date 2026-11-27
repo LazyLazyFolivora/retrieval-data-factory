@@ -59,8 +59,8 @@
 
 | 记录 | 可确定的原因 | 归类 |
 | --- | --- | --- |
-| 三个 Europe PMC 步骤返回 `All connection attempts failed` | 当前运行的连接失败；未证明来源长期不可用 | 外部运行条件 |
-| 两次 PubMed 读取使用 `external.documents.fetch` | 该动作不存在；实际目录支持 `external.documents.read` / `external.records.lookup`，底层操作才叫 `fetch` | 工具协议使用与恢复问题，可用合法动作约束、清楚报错改善；不是已证明的能力上限 |
+| 三个 Europe PMC 步骤返回 `All connection attempts failed` | 当前运行的连接失败；未证明来源长期不可用
+d` / `external.records.lookup`，底层操作才叫 `fetch` | 工具协议使用与恢复问题，可用合法动作约束、清楚报错改善；不是已证明的能力上限 |
 | PrimeKG 查询 `Calcium` 返回实体缺失或歧义 | 返回明确建议先 `graph.resolve`，但本候选没有完成恢复 | 参数使用 / 检索策略问题 |
 | CTD 三次为空、一次 PubMed 检索为空 | 只能说明本次查询未返回结果，不能说明研究关系不存在 | 检索覆盖不足 |
 | 最终三个方面均报告缺口 | 没有传给造题角色的有效发现；并非输入预算耗尽 | 编排应准确记录证据不足 |

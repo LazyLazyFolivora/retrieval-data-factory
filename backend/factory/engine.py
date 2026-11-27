@@ -117,8 +117,11 @@ class Engine:
         return self.registry.candidates(self.request(run_id).source_ids)
 
     def target_progress(self, run_id: str) -> int:
+        request = self.request(run_id)
+        if request.target_basis == "usable":
+            return sum(row["collection"] in {"core", "incidental"} for row in self.store.samples(run_id))
         rows = self.store.samples(run_id, "core")
-        return count_integrative(self.store, rows) if self.request(run_id).research_mode == "integrative" else len(rows)
+        return count_integrative(self.store, rows) if request.research_mode == "integrative" else len(rows)
 
     def strategy(self, run_id: str) -> str | None:
         mode = self.request(run_id).orchestration_mode
@@ -139,6 +142,7 @@ class Engine:
                     "content": canonical(
                         {
                             "research_scope": self.request(run_id).research_scope,
+                            "discovery_seeds": self.request(run_id).discovery_seeds,
                             "time_range": self.request(run_id).time_range,
                             "available_sources": self.catalog(run_id),
                             "previous_candidate_feedback": cursor.get("candidate_feedback"),
@@ -229,13 +233,13 @@ class Engine:
         findings = cursor.get("aspect_findings", [])
         selected = {sid for f in findings for sid in f.get("evidence_step_ids", [])}
         steps = [s for s in self.store.steps(run_id, self.session(run_id)) if s["local_id"] in selected]
-        packet_budget = self.gateway.config.work_tokens
+        packet_budget = self.gateway.config.input_capacity
         packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
         messages = [
             {"role": "system", "content": "The investigation has real findings but only one contributing source. You have ONE chance to add a genuinely complementary information need using another available source. Read the actual findings and catalog: choose a genomic property, recorded relationship, applicability condition or other relevant information that changes ONE coherent comparison/selection/explanation. Do not add identity trivia, repeat a paper via a mirror, demand unavailable entity types, or force FDA for non-regulatory questions. Return kind=complete_aspect, note explaining feasibility, and additional_needs with at most ONE new need (unique aspect_id, entities, depends_on referencing existing needs, candidate_sources/capabilities, evidence_role). No tool actions in this decision. If no suitable complement is feasible, additional_needs=[] and explain the gap. Actual querying follows through the normal research agent."},
             {"role": "user", "content": canonical({"agenda": agenda, "evidence_packet": packet, "available_sources": self.catalog(run_id)})},
         ]
-        while (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.work_tokens:
+        while (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.input_capacity:
             packet_budget //= 2
             packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
             if packet_budget < 256 or not packet["actual_aspect_evidence"]:
@@ -337,7 +341,17 @@ class Engine:
             )
             cursor = self.cursor(run_id)
         if cursor.get("candidate", 0) >= request.budget.max_candidates:
-            self.write(run_id, status="completed_with_gaps", error="Candidate budget reached before target")
+            attempted = cursor["candidate"]
+            completed = self.target_progress(run_id)
+            self.write(
+                run_id,
+                status="completed_with_gaps",
+                error=(
+                    f"候选问题尝试上限已用尽（{attempted}/{request.budget.max_candidates} 次，"
+                    f"max_candidates）；目标题目 {completed}/{request.target_count} 道。"
+                    "可在任务详情的「调整恢复预算」中提高「候选数」后恢复。"
+                ),
+            )
             return
         agenda = None
         if request.research_mode == "integrative":
@@ -376,12 +390,14 @@ class Engine:
                         "existing_questions": [row["question"] for row in self.store.samples(run_id)][:15],
                         "progress": {
                             "accepted_core": len(self.store.samples(run_id, "core")),
-                            "target_core": request.target_count,
+                            "target_samples": request.target_count,
                             "accepted_target": self.target_progress(run_id),
+                            "target_basis": request.target_basis,
                             "research_mode": request.research_mode,
-                            "notice": "In integrative mode ONLY eligible integrative samples meet the target. Ordinary core, auxiliary and duplicate questions do not.",
+                            "notice": "Evidence-sufficient replayed core or incidental samples meet the target; auxiliary and duplicate questions do not." if request.target_basis == "usable" else "In integrative mode ONLY eligible integrative samples meet the target. Ordinary core, auxiliary and duplicate questions do not.",
                         },
                         "research_agenda": agenda,
+                        "discovery_seeds": request.discovery_seeds,
                         "current_aspect": agenda["aspects"][cursor["aspect_index"]] if agenda else None,
                         "aspect_findings": cursor.get("aspect_findings", []),
                         **({"source_evidence_inventory": source_evidence_inventory(
@@ -392,7 +408,7 @@ class Engine:
             }
         )
         iteration = cursor.get("research_iteration", 0)
-        if strategy and (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.work_tokens:
+        if strategy and (await self.gateway.count(contract_messages(InvestigationDecision, messages)))[0] > self.gateway.config.input_capacity:
             # Coverage is optional navigation metadata; never evict observations for it.
             payload = json.loads(messages[-1]["content"])
             payload.pop("source_evidence_inventory", None)
@@ -541,6 +557,7 @@ class Engine:
     async def compose(self, run_id: str) -> None:
         cursor = self.cursor(run_id)
         integrated = bool(cursor.get("research_brief_ref"))
+        dependency_first = integrated and self.request(run_id).composition_mode == "dependency_first"
         structured = integrated and self.request(run_id).composition_mode == "evidence_graph"
         attributed = integrated and self.request(run_id).composition_mode == "attribution_first"
         schema = EvidenceComposition if structured else SynthesisQuestion if integrated else QuestionDraft
@@ -552,13 +569,13 @@ class Engine:
         if cursor.get("research_brief_ref"):
             findings = cursor.get("aspect_findings", [])
             steps = list({s["local_id"]: s for s in self.store.steps(run_id, self.session(run_id))}.values())
-            packet_budget = self.gateway.config.work_tokens * 2
+            packet_budget = self.gateway.config.input_capacity * 2
             packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
             messages = [
                 {
                     "role": "system",
                     "content": prompt("strategy_synthesize") if strategy else synthesis_instructions(
-                        "direct" if attributed else self.request(run_id).composition_mode
+                        "direct" if attributed or dependency_first else self.request(run_id).composition_mode
                     ),
                 },
                 {"role": "user", "content": canonical(packet)},
@@ -585,7 +602,7 @@ class Engine:
             # The packet already labels source and step IDs. Avoid duplicating a
             # whole-session inventory at the expense of the original evidence.
         if cursor.get("research_brief_ref"):
-            while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.work_tokens:
+            while (await self.gateway.count(contract_messages(schema, messages)))[0] > self.gateway.config.input_capacity:
                 packet_budget //= 2
                 packet = synthesis_packet(self.request(run_id).research_scope, findings, steps, packet_budget)
                 messages[1]["content"] = canonical(packet)
@@ -606,7 +623,26 @@ class Engine:
                 )
                 return
         session = self.candidate_session(run_id)
-        if attributed:
+        if dependency_first:
+            from .dependency_composition import compose_dependency
+
+            try:
+                response, dependency = await compose_dependency(
+                    self.gateway,
+                    run_id,
+                    session,
+                    self.request(run_id).research_scope,
+                    [s for s in steps if s["local_id"] in visible_evidence],
+                )
+            except ValueError as exc:
+                reason = "Invalid dependency selection or mapping: " + str(exc)
+                self.feedback(run_id, reason)
+                self.change(
+                    run_id, "next", rejected_reason=reason, candidate_feedback={"rejected": True, "reason": reason}
+                )
+                return
+            self.store.artifact(run_id, "composition.dependency", dependency)
+        elif attributed:
             try:
                 response = await compose_attributed(
                     self.gateway,
@@ -635,7 +671,7 @@ class Engine:
                 if step["local_id"] in selected
                 for unit in evidence_units(step, identities)
             }
-            if not strategy and not attributed and len(materials) < 3 and len(proposed.aspects) >= 3:
+            if not strategy and not attributed and not dependency_first and len(materials) < 2 and len(proposed.aspects) >= 2:
                 response = await self.gateway.ask(
                     run_id,
                     session,
@@ -647,7 +683,7 @@ class Engine:
                         {"role": "assistant", "content": response.model_dump_json()},
                         {
                             "role": "user",
-                            "content": f"Your selected evidence contains only {len(materials)} distinct material records. Recompose once around complementary information that really needs at least three observed materials. Change the information needs if necessary; do not merely add unused steps or relabel one paper as several aspects. Use only the actual evidence packet. If the packet genuinely cannot sustain this, preserve an honest simpler question rather than inventing facts.",
+                            "content": f"Your selected evidence contains only {len(materials)} distinct material records. Recompose once around complementary information from at least two observed materials. Change the information needs if necessary; do not merely add unused steps or relabel one paper as several aspects. Use only the actual evidence packet. If the packet genuinely cannot sustain this, preserve an honest simpler question rather than inventing facts.",
                         },
                     ],
                 )
@@ -846,7 +882,7 @@ class Engine:
         )
         audit = resolve_citations(audit, quotes)
         validation = assess(draft, steps, audit)
-        validation["integration"] = assess_integration(draft, steps, audit, validation, minimum_aspects=2 if strategy else 3)
+        validation["integration"] = assess_integration(draft, steps, audit, validation, minimum_aspects=2)
         if self.request(run_id).orchestration_mode == "identity_evidence":
             report = contribution_report(self.store.get(cursor["research_brief_ref"]), draft, steps, validation)
             validation["orchestration"] = report
@@ -920,37 +956,38 @@ class Engine:
         steps = [s for s in selected["steps"] if s["id"] in validation["retained_execution_ids"]]
         if not steps:
             steps = list({s["local_id"]: s for s in selected["steps"]}.values())
-        review = AnswerReview(quality="needs_review", issues=["Lightweight answer check not completed"])
-        try:
-            review = await self.gateway.ask(
-                run_id,
-                self.candidate_session(run_id),
-                "answer_review",
-                "once",
-                AnswerReview,
-                [
-                    {"role": "system", "content": prompt("review") + (
-                        "\nFor FDA evidence distinguish Indications and Usage from Clinical Studies eligibility. A trial exclusion is not an explicit regulatory contraindication or proof of no benefit. Correct this locally if the question is otherwise supported."
-                        if self.request(run_id).orchestration_mode == "identity_evidence" else ""
-                    )},
-                    {
-                        "role": "user",
-                        "content": canonical(
-                            {
-                                "question": draft.question,
-                                "reference_answer": draft.reference_answer,
-                                "evidence": [
-                                    {"step_id": s["local_id"], "observation": s["observation"]} for s in steps
-                                ],
-                            }
-                        ),
-                    },
-                ],
-                output_tokens=2400,
-                repair=False,
-            )
-        except (ModelFailure, BudgetExceeded) as exc:
-            self.store.event(run_id, "answer_review.not_completed", {"reason": str(exc)}, "review")
+        review = AnswerReview(quality="needs_review", issues=["Answer prose not reviewed"])
+        if self.request(run_id).target_basis != "usable":
+            try:
+                review = await self.gateway.ask(
+                    run_id,
+                    self.candidate_session(run_id),
+                    "answer_review",
+                    "once",
+                    AnswerReview,
+                    [
+                        {"role": "system", "content": prompt("review") + (
+                            "\nFor FDA evidence distinguish Indications and Usage from Clinical Studies eligibility. A trial exclusion is not an explicit regulatory contraindication or proof of no benefit. Correct this locally if the question is otherwise supported."
+                            if self.request(run_id).orchestration_mode == "identity_evidence" else ""
+                        )},
+                        {
+                            "role": "user",
+                            "content": canonical(
+                                {
+                                    "question": draft.question,
+                                    "reference_answer": draft.reference_answer,
+                                    "evidence": [
+                                        {"step_id": s["local_id"], "observation": s["observation"]} for s in steps
+                                    ],
+                                }
+                            ),
+                        },
+                    ],
+                    output_tokens=2400,
+                    repair=False,
+                )
+            except (ModelFailure, BudgetExceeded) as exc:
+                self.store.event(run_id, "answer_review.not_completed", {"reason": str(exc)}, "review")
         if review.revised_answer:
             draft = draft.model_copy(update={"reference_answer": review.revised_answer})
         if not review.question_supported:
@@ -1066,7 +1103,7 @@ class Engine:
             "integration_goal": draft.integration_goal,
             "collection": collection,
             "status": status,
-            "outcome": "answered" if collection != "auxiliary" else "insufficient_evidence",
+            "outcome": "evidence_sufficient" if collection != "auxiliary" else "insufficient_evidence",
             "termination_reason": "declared_information_requirements_met"
             if collection != "auxiliary"
             else "declared_requirements_not_established",
@@ -1075,7 +1112,8 @@ class Engine:
             "requirements": requirements,
             "validation": validation,
             "answer_quality": review.quality,
-            "answer_supervision_eligible": review.question_supported
+            "answer_supervision_eligible": bool(draft.reference_answer.strip())
+            and review.question_supported
             and review.quality == "evidence_consistent"
             and not review.revised_answer,
             "answer_review": review.model_dump(),
@@ -1094,6 +1132,7 @@ class Engine:
             },
             "construction": {
                 "research_scope": self.request(run_id).research_scope,
+                "composition_mode": self.request(run_id).composition_mode,
                 "note": draft.construction_note,
                 "research_session": self.session(run_id),
                 "composition_revision": cursor.get("composition_revision", 0),

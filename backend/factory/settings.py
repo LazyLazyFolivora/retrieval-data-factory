@@ -16,7 +16,6 @@ class ModelSettings(BaseModel):
     model: str = "Qwen3.6-FP8"
     api_key_env: str = "FACTORY_MODEL_API_KEY"
     context_window: int = Field(default=131072, ge=4096)
-    work_tokens: int = Field(default=48000, ge=1024)
     output_tokens: int = Field(default=8192, ge=256)
     safety_tokens: int = Field(default=4096, ge=256)
     timeout: int = Field(default=180, ge=5, le=900)
@@ -26,9 +25,13 @@ class ModelSettings(BaseModel):
 
     @model_validator(mode="after")
     def valid_budget(self) -> ModelSettings:
-        if self.work_tokens + self.output_tokens + self.safety_tokens > self.context_window:
-            raise ValueError("Model input, output and safety budgets exceed context_window")
+        if self.output_tokens + self.safety_tokens >= self.context_window:
+            raise ValueError("Model output reserve and safety margin must fit within context_window")
         return self
+
+    @property
+    def input_capacity(self) -> int:
+        return self.context_window - self.output_tokens - self.safety_tokens
 
 
 class SourceSettings(BaseModel):
@@ -85,6 +88,17 @@ class Settings(BaseModel):
         path = Path(os.environ.get("FACTORY_WORKSPACE", self.workspace)).expanduser()
         return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
 
+    @property
+    def source_proxy(self) -> str:
+        return os.environ.get("FACTORY_SOURCE_PROXY", "").strip()
+
+    @property
+    def source_proxy_sources(self) -> set[str]:
+        if not self.source_proxy:
+            return set()
+        names = os.environ.get("FACTORY_SOURCE_PROXY_SOURCES", "hgnc,ensembl,europe_pmc")
+        return {name.strip() for name in names.split(",") if name.strip()}
+
 
 def config_path() -> Path:
     return Path(os.environ.get("FACTORY_CONFIG", ROOT / "config.local.json")).resolve()
@@ -104,8 +118,6 @@ def load_settings() -> Settings:
     sources.update(payload.get("sources", {}))
     payload["sources"] = sources
     result = Settings.model_validate(payload)
-    if result.model.work_tokens + result.model.output_tokens + result.model.safety_tokens > result.model.context_window:
-        raise ValueError("Model input, output and safety budgets exceed context_window")
     return result
 
 

@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import io
+import zipfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .contracts import Action, Budget, ExportRequest, ProductionRequest, RunRequest, uid
+from .contracts import Action, Budget, ExportRequest, ImportedProduction, ProductionRequest, RunRequest, ScopeImport, uid
 from .exporter import export_dataset
 from .production import Production
 from .settings import Settings, load_settings, save_settings
@@ -36,8 +39,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             trust_env=False,
             headers={"User-Agent": "RetrievalDataFactory/0.1"},
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
-        ) as client:
-            pool = WorkerPool(initial, store, client)
+        ) as client, httpx.AsyncClient(
+            trust_env=False,
+            proxy=initial.source_proxy or None,
+            headers={"User-Agent": "RetrievalDataFactory/0.1"},
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+        ) as source_client:
+            pool = WorkerPool(initial, store, client, source_client=source_client)
             worker = pool.workers[0]
             app.state.settings, app.state.store, app.state.worker = initial, store, worker
             app.state.worker_pool = pool
@@ -109,7 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             checks = {
                 "primekg": ("graph.resolve", {"name": "EGFR", "limit": 2}),
-                "ctd": ("external.records.search", {"query": "lung cancer", "limit": 1}),
+                "ctd": ("external.records.search", {"query": "aspirin", "limit": 1}),
                 "pubmed": ("external.documents.search", {"query": "EGFR", "limit": 1}),
                 "europe_pmc": ("external.documents.search", {"query": "EGFR", "limit": 1}),
                 "hgnc": ("external.records.lookup", {"name": "EGFR"}),
@@ -119,7 +127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "web": ("external.documents.search", {"query": "EGFR cancer research", "limit": 1}),
                 "fda_labels": ("external.records.search", {"query": "osimertinib", "limit": 1}),
                 "fda_approvals": ("external.records.search", {"query": "TAGRISSO", "limit": 1}),
-                "doi_fulltext": ("external.documents.read", {"doi": "10.1038/s41586-020-03151-3", "limit": 1}),
+                "doi_fulltext": ("external.documents.read", {"doi": "10.1371/journal.pone.0000001", "limit": 1}),
             }
             capability, args = checks[source_id]
             probe_owner = uid("probe_")
@@ -206,12 +214,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.post("/api/productions/from-scopes", status_code=201)
+    async def create_imported_production(value: ImportedProduction):
+        if value.config.topic_source != "imported":
+            raise HTTPException(422, "Imported production requires imported topics")
+        known = {p["source_id"] for p in app.state.worker.registry.catalog()}
+        if not set(value.config.source_ids) <= known or not app.state.worker.registry.candidates(value.config.source_ids):
+            raise HTTPException(422, "Select configured sources")
+        available = {s["strategy_id"] for s in strategy_catalog(app.state.worker.registry.candidates(value.config.source_ids)) if s["available"]}
+        if not set(value.config.allowed_strategies) <= available:
+            raise HTTPException(422, "An allowed strategy requires capabilities missing from selected sources")
+        if any(scope.strategy_id and scope.strategy_id not in available for scope in value.scopes):
+            raise HTTPException(422, "A topic strategy requires capabilities missing from selected sources")
+        try:
+            return production().create(value.config, value.scopes)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/topic-skill/download")
+    async def download_topic_skill():
+        skill = Path(__file__).resolve().parents[2] / "skills" / "biomedical-topic-generation" / "SKILL.md"
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            bundle.write(skill, "biomedical-topic-generation/SKILL.md")
+        archive.seek(0)
+        return StreamingResponse(archive, media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="biomedical-topic-generation.zip"',
+        })
+
     @app.get("/api/productions/{production_id}")
     async def production_detail(production_id: str):
         try:
             return production().detail(production_id)
         except KeyError as exc:
             raise HTTPException(404, "Production not found") from exc
+
+    @app.post("/api/productions/{production_id}/scopes")
+    async def import_production_scopes(production_id: str, value: ScopeImport):
+        try:
+            config = ProductionRequest.model_validate(production().detail(production_id)["config"])
+            available = {s["strategy_id"] for s in strategy_catalog(app.state.worker.registry.candidates(config.source_ids)) if s["available"]}
+            if any(scope.strategy_id and scope.strategy_id not in available for scope in value.scopes):
+                raise HTTPException(422, "A topic strategy requires capabilities missing from selected sources")
+            return production().import_scopes(production_id, value.scopes)
+        except KeyError as exc:
+            raise HTTPException(404, "Production not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/productions/{production_id}/{action}")
     async def production_control(production_id: str, action: str):
@@ -227,9 +276,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     store(),
                     ExportRequest(
                         run_ids=ids,
-                        collections=["core"],
+                        collections=["core", "incidental"],
                         languages=["en", "zh"] if config.translate else ["en"],
-                        integrative_only=True,
+                        training_purpose="planner_minimal",
                         include_evidence=False,
                     ),
                 )

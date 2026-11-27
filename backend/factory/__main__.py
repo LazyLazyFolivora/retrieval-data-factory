@@ -18,10 +18,15 @@ from .worker import WorkerPool
 
 async def worker_main() -> None:
     settings = load_settings()
-    async with httpx.AsyncClient(trust_env=False, headers={"User-Agent": "RetrievalDataFactory/0.1"}) as client:
+    async with httpx.AsyncClient(
+        trust_env=False, headers={"User-Agent": "RetrievalDataFactory/0.1"}
+    ) as client, httpx.AsyncClient(
+        trust_env=False, proxy=settings.source_proxy or None,
+        headers={"User-Agent": "RetrievalDataFactory/0.1"},
+    ) as source_client:
         store = Store(settings.workspace_path, settings.database)
         try:
-            await WorkerPool(settings, store, client, reload_config=True).serve()
+            await WorkerPool(settings, store, client, reload_config=True, source_client=source_client).serve()
         finally:
             store.close()
 

@@ -19,10 +19,14 @@ logger = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, settings: Settings, store: Store, client: httpx.AsyncClient, reload_config: bool = False):
+    def __init__(
+        self, settings: Settings, store: Store, client: httpx.AsyncClient,
+        reload_config: bool = False, source_client: httpx.AsyncClient | None = None,
+    ):
         self.settings, self.store, self.client = settings, store, client
+        self.source_client = source_client or client
         self.gateway = Gateway(settings.model, store, client)
-        self.registry = Registry(settings, store, client)
+        self.registry = Registry(settings, store, client, proxy_client=self.source_client)
         self.stopping = asyncio.Event()
         self.reload_config = reload_config
 
@@ -59,7 +63,7 @@ class Worker:
             engine = Engine(
                 self.store,
                 Gateway(self.settings.model, self.store, self.client, owner),
-                Registry(self.settings, self.store, self.client, owner),
+                Registry(self.settings, self.store, self.client, owner, proxy_client=self.source_client),
                 owner,
             )
             processing = asyncio.create_task(
@@ -109,8 +113,14 @@ class Worker:
 
 
 class WorkerPool:
-    def __init__(self, settings: Settings, store: Store, client: httpx.AsyncClient, reload_config: bool = False):
-        self.workers = [Worker(settings, store, client, reload_config) for _ in range(settings.worker_concurrency)]
+    def __init__(
+        self, settings: Settings, store: Store, client: httpx.AsyncClient,
+        reload_config: bool = False, source_client: httpx.AsyncClient | None = None,
+    ):
+        self.workers = [
+            Worker(settings, store, client, reload_config, source_client)
+            for _ in range(settings.worker_concurrency)
+        ]
 
     async def serve(self) -> None:
         tasks = [asyncio.create_task(worker.serve()) for worker in self.workers]

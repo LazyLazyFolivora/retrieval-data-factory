@@ -1,5 +1,7 @@
 """Explicit training qualifications; construction facts never become model inputs."""
 
+import re
+
 from .store import canonical, digest
 
 
@@ -50,12 +52,29 @@ def assess_handoff(blueprint: dict, validation: dict, question: str = "", public
 def qualifications(sample: dict) -> dict:
     validation = sample["validation"]
     handoff = validation.get("handoff", {})
+    strategy_handoff_required = bool(sample.get("semantic_task", {}).get("blueprint"))
+    handoff_ok = handoff.get("eligible", False) if strategy_handoff_required else True
     planner = bool(
         validation.get("planning_eligible")
         and validation.get("integration", {}).get("eligible")
-        and handoff.get("eligible")
+        and handoff_ok
     )
-    issues = list(handoff.get("issues", ["No research-to-question handoff assessment"]))
+    reference_planner = bool(
+        validation.get("sufficiency")
+        and validation.get("parameter_visibility")
+        and validation.get("execution", {}).get("passed")
+    )
+    step_sources = {step["local_id"]: step["source_id"] for step in sample.get("steps", [])}
+    supported_steps = {
+        step_id
+        for row in validation.get("audit", {}).get("grounding", [])
+        if row.get("supported")
+        for support_set in row.get("support_sets", [])
+        for step_id in support_set
+    }
+    supported_sources = {step_sources[step_id] for step_id in supported_steps if step_id in step_sources}
+    weak_planner = bool(not strategy_handoff_required and validation.get("planning_eligible") and len(supported_sources) >= 2)
+    issues = list(handoff.get("issues", ["No research-to-question handoff assessment"] if strategy_handoff_required else []))
     if not validation.get("planning_eligible"):
         issues.append("Reference trajectory has not passed the existing planning checks")
     if not validation.get("integration", {}).get("eligible"):
@@ -63,6 +82,8 @@ def qualifications(sample: dict) -> dict:
     return {
         "version": "1",
         "planner_supervision": planner,
+        "planner_reference_supervision": reference_planner,
+        "planner_weak_supervision": weak_planner,
         "answer_supervision": bool(sample.get("answer_supervision_eligible") and validation.get("sufficiency")),
         "status": "planner_candidate"
         if planner
@@ -71,6 +92,8 @@ def qualifications(sample: dict) -> dict:
         else "not_assessed",
         "issues": list(dict.fromkeys(issues)),
         "scope": "Evidence-backed reference supervision; no global optimality claim",
+        "qualification_basis": "strategy_handoff" if strategy_handoff_required else "general_replay_and_integration",
+        "weak_basis": "replayed_core_with_two_grounded_sources" if weak_planner else None,
     }
 
 
@@ -137,3 +160,29 @@ def task_variant_key(sample: dict) -> str:
     return digest({"evidence_group": sample.get("task_group_id"), "route": route_fingerprint(sample["reference_plan"]),
                    "requirements": sorted(" ".join(r["description"].casefold().split()) for r in requirements),
                    "public_context": sample.get("public_context", {})})
+
+
+def question_split_groups(samples: list[dict], threshold: float = 0.55) -> dict[str, str]:
+    """Keep near-paraphrases together within one frozen release; never delete them."""
+    parent = list(range(len(samples)))
+    tokens = [set(re.findall(r"[a-z][a-z0-9_-]*|[\u4e00-\u9fff]", sample["question"].casefold()))
+              for sample in samples]
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for left in range(len(samples)):
+        for right in range(left + 1, len(samples)):
+            same_group = samples[left]["task_group_id"] == samples[right]["task_group_id"]
+            overlap = len(tokens[left] & tokens[right])
+            similar = bool(overlap and overlap / len(tokens[left] | tokens[right]) >= threshold)
+            if same_group or similar:
+                parent[root(right)] = root(left)
+    representatives = {
+        root(index): min(samples[member]["task_group_id"] for member in range(len(samples)) if root(member) == root(index))
+        for index in range(len(samples))
+    }
+    return {sample["sample_id"]: representatives[root(index)] for index, sample in enumerate(samples)}

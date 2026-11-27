@@ -76,7 +76,7 @@ class ContextManager:
             )
         messages = [*pinned, *[{"role": row["role"], "content": row["content"]} for row in history]]
         count, _ = await self.gateway.count(messages)
-        target = self.gateway.config.work_tokens
+        target = self.gateway.config.input_capacity
         if count <= int(target * 0.8):
             return messages
         if len(history) < 4:
@@ -87,7 +87,7 @@ class ContextManager:
         summary_input = [
             {
                 "role": "system",
-                "content": "Maintain a compact research memory for the CURRENT investigation. At most 12 short facts, 8 goals, 8 unresolved items, 8 failed queries and 5 hypotheses. Each item is one concise sentence. Prioritize current aspects and latest candidate feedback, not an exhaustive recap. Materials remain available by step ID: do not copy abstracts or all prior candidates. Preserve limits, negative conditions and conflicts. Each fact MUST cite previously visible step IDs. Hypotheses are not facts. Do not read hidden raw materials, invent facts or reproduce private chain-of-thought. Keep the entire JSON under 2500 output tokens.",
+                "content": "Maintain a compact research memory for the CURRENT investigation. At most 12 short facts, 8 goals, 8 unresolved items, 8 failed queries and 5 hypotheses. Each item is one concise sentence. Prioritize current aspects and latest candidate feedback, not an exhaustive recap. Materials remain available by step ID: do not copy abstracts or all prior candidates. Preserve limits, negative conditions and conflicts. Each known fact MUST cite actual successful observation step IDs from this session; a planned, failed, empty, unavailable or indeterminate step is not a factual source. Put failed retrievals in failed_queries and uncertain interpretations in hypotheses or unresolved. Hypotheses are not facts. Do not read hidden raw materials, invent facts or reproduce private chain-of-thought. Keep the entire JSON under 2500 output tokens.",
             },
             {
                 "role": "user",
@@ -102,13 +102,20 @@ class ContextManager:
         memory = await self.gateway.ask(
             run_id, session_id, "context_summary", str(old[-1]["id"]), ResearchMemory, summary_input, output_tokens=3500
         )
-        known_steps = {s["local_id"] for s in self.store.steps(run_id, session_id)}
+        known_steps = {s["local_id"] for s in self.store.steps(run_id, session_id) if s["status"] == "succeeded"}
         invalid = [fact for fact in memory.known_facts if not fact.observation_ids or not set(fact.observation_ids) <= known_steps]
         if invalid:
-            if request.orchestration_mode in {"general", "identity_evidence"}:
-                raise ModelFailure("Summary facts require citations to observations within their session")
             memory.known_facts = [fact for fact in memory.known_facts if fact not in invalid]
-            self.store.event(run_id, "context.invalid_facts_omitted", {"count": len(invalid), "session_id": session_id}, "context")
+            self.store.event(
+                run_id,
+                "context.invalid_facts_omitted",
+                {
+                    "count": len(invalid),
+                    "session_id": session_id,
+                    "invalid_observation_ids": sorted({item for fact in invalid for item in fact.observation_ids if item not in known_steps}),
+                },
+                "context",
+            )
             memory.unresolved = ["Some summary facts had invalid citations and were omitted; consult original observations via context tools.", *memory.unresolved[:7]]
         key = self.store.put(memory.model_dump())
         until = old[-1]["id"]

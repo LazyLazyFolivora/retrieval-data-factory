@@ -260,21 +260,58 @@ def ctd_lookup(path: str, args: dict[str, Any]) -> dict[str, Any]:
     deadline = time.monotonic() + 12
     db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
     try:
-        rows = db.execute("SELECT * FROM ctd_records WHERE chemical_id=? LIMIT ?", (name, limit(args))).fetchall()
-        if not rows:
-            rows = db.execute(
-                "SELECT * FROM ctd_records WHERE normalized_disease_name=? LIMIT ?", (name.lower(), limit(args))
-            ).fetchall()
-        if not rows:
+        predicate, value, distinct_key = "chemical_id=?", name, "disease_id"
+        if not db.execute("SELECT 1 FROM ctd_records WHERE chemical_id=? LIMIT 1", (name,)).fetchone():
+            predicate, value, distinct_key = "normalized_disease_name=?", name.lower(), "chemical_id"
+        if not db.execute(f"SELECT 1 FROM ctd_records WHERE {predicate} LIMIT 1", (value,)).fetchone():
             chemical_id = _ctd_names(str(target.resolve()), target.stat().st_mtime_ns).get(name.casefold())
             if chemical_id:
+                predicate, value, distinct_key = "chemical_id=?", chemical_id, "disease_id"
                 deadline = time.monotonic() + 12
-                rows = db.execute(
-                    "SELECT * FROM ctd_records WHERE chemical_id=? LIMIT ?", (chemical_id, limit(args))
-                ).fetchall()
+        wanted = limit(args)
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        groups = (
+            ("direct_evidence IS NOT NULL AND direct_evidence<>''", "LENGTH(COALESCE(pubmed_ids,'')) DESC"),
+            ("(direct_evidence IS NULL OR direct_evidence='')", "COALESCE(inference_score,0) DESC"),
+        )
+        candidates = []
+        for evidence_filter, ranking in groups:
+            ranked = db.execute(
+                f"WITH ranked AS (SELECT *, ROW_NUMBER() OVER "
+                f"(PARTITION BY {distinct_key} ORDER BY {ranking}) AS evidence_rank "
+                f"FROM ctd_records WHERE {predicate} AND {evidence_filter}) "
+                f"SELECT * FROM ranked WHERE evidence_rank=1 ORDER BY {ranking} LIMIT ?",
+                (value, max(wanted * 4, 32)),
+            ).fetchall()
+            candidates.append([{k: v for k, v in dict(row).items() if k != "evidence_rank"} for row in ranked])
+        for group, quota in zip(candidates, ((wanted + 1) // 2, wanted // 2), strict=True):
+            if quota == 0:
+                continue
+            selected = 0
+            for row in group:
+                key = str(row.get(distinct_key) or row.get("normalized_disease_name") or row.get("chemical_id"))
+                if key in seen:
+                    continue
+                rows.append(row)
+                seen.add(key)
+                selected += 1
+                if selected >= quota:
+                    break
+        if len(rows) < wanted:
+            for group in candidates:
+                for row in group:
+                    key = str(row.get(distinct_key) or row.get("normalized_disease_name") or row.get("chemical_id"))
+                    if key not in seen:
+                        rows.append(row)
+                        seen.add(key)
+                    if len(rows) >= wanted:
+                        break
+                if len(rows) >= wanted:
+                    break
         return {
-            "records": [dict(row) for row in rows],
-            "coverage": "bounded CTD records; exact chemical names/IDs or disease names; direct/inferred evidence distinguished",
+            "records": rows,
+            "coverage": "bounded diverse CTD records; exact chemical names/IDs or disease names; cited direct and high-score inferred evidence balanced when available",
         }
     finally:
         db.close()

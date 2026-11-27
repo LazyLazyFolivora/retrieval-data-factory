@@ -15,6 +15,7 @@ from trafilatura import extract
 
 from ..settings import SourceSettings
 from .base import SourceError, Transport, limit, query_text
+from .tavily import POOL
 
 
 def xml_root(text: str) -> etree._Element:
@@ -76,11 +77,12 @@ async def pubmed(operation: str, args: dict, config: SourceSettings, transport: 
                 params["datetype"] = "pdat"
         payload = await transport.get_json(base + "/esearch.fcgi", params)
         result = payload.get("esearchresult", {})
-        if result.get("errorlist"):
-            raise SourceError("PubMed rejected query: " + json.dumps(result["errorlist"]))
+        query_warnings = result.get("errorlist") or {}
+        if query_warnings.get("fieldsnotfound") or set(query_warnings) - {"phrasesnotfound", "fieldsnotfound"}:
+            raise SourceError("PubMed rejected query: " + json.dumps(query_warnings))
         ids = result.get("idlist", [])
         if not ids:
-            return {"records": [], "total": int(result.get("count", 0))}
+            return {"records": [], "total": int(result.get("count", 0)), "query_warnings": query_warnings}
         metadata = await transport.get_json(
             base + "/esummary.fcgi", {"db": "pubmed", "id": ",".join(ids), "retmode": "json"}
         )
@@ -99,6 +101,7 @@ async def pubmed(operation: str, args: dict, config: SourceSettings, transport: 
                 for item in ids
             ],
             "total": int(result.get("count", len(ids))),
+            "query_warnings": query_warnings,
             "coverage": "metadata only; fetch known IDs for abstracts",
         }
     record_id = known_id(args)
@@ -140,9 +143,17 @@ async def pubmed(operation: str, args: dict, config: SourceSettings, transport: 
 async def europe_pmc(operation: str, args: dict, config: SourceSettings, transport: Transport) -> dict:
     base = config.base_url.rstrip("/")
     if operation == "search":
+        query = query_text(args)
+        sort = args.get("sort", "relevance")
+        if sort in {"pub_date", "date", "publication_date"}:
+            query += " sort_date:y"
+        elif sort in {"cited", "citations"}:
+            query += " sort_cited:y"
+        elif sort != "relevance":
+            raise SourceError("Europe PMC sort must be relevance, pub_date or cited")
         payload = await transport.get_json(
             base + "/search",
-            {"query": query_text(args), "format": "json", "resultType": "core", "pageSize": limit(args)},
+            {"query": query, "format": "json", "resultType": "core", "pageSize": limit(args)},
         )
         rows = payload.get("resultList", {}).get("result", [])
         return {
@@ -282,17 +293,32 @@ async def structured(source_id: str, operation: str, args: dict, config: SourceS
     if source_id in {"fda_labels", "fda_approvals"}:
         if operation == "lookup":
             value = known_id(args)
-            search = ('id:"' + value + '"') if source_id == "fda_labels" else ('application_number:"' + value + '"')
+            searches = [('id:"' + value + '"') if source_id == "fda_labels" else ('application_number:"' + value + '"')]
         elif args.get("search"):
-            search = str(args["search"])
+            searches = [str(args["search"])]
         else:
-            field = "openfda.generic_name" if source_id == "fda_labels" else "products.brand_name"
-            search = field + ':"' + query_text(args).replace('"', "") + '"'
-        params = {"search": search, "limit": limit(args, 10), "skip": max(0, min(int(args.get("offset", 0)), 1000))}
-        if config.api_key_env and os.environ.get(config.api_key_env):
-            params["api_key"] = os.environ[config.api_key_env]
-        payload = await transport.get_json(config.base_url, params)
-        records = payload.get("results", [])
+            names = [part.strip() for part in re.split(r"\s+OR\s+", query_text(args), flags=re.IGNORECASE) if part.strip()][:3]
+            fields = (
+                ("openfda.generic_name", "openfda.brand_name")
+                if source_id == "fda_labels"
+                else ("products.active_ingredients.name", "products.brand_name", "openfda.generic_name")
+            )
+            searches = [field + ':"' + name.replace('"', "") + '"' for name in names for field in fields]
+        records, attempted = [], []
+        for search in searches:
+            params = {"search": search, "limit": limit(args, 10), "skip": max(0, min(int(args.get("offset", 0)), 1000))}
+            if config.api_key_env and os.environ.get(config.api_key_env):
+                params["api_key"] = os.environ[config.api_key_env]
+            attempted.append(search)
+            try:
+                payload = await transport.get_json(config.base_url, params)
+            except SourceError as exc:
+                if exc.status != "empty":
+                    raise
+                continue
+            records = payload.get("results", [])
+            if records:
+                break
         if source_id == "fda_labels":
             fields = args.get(
                 "fields",
@@ -308,7 +334,12 @@ async def structured(source_id: str, operation: str, args: dict, config: SourceS
             ]
         return {
             "records": records,
-            "coverage": "FDA labels are distinct from approval records; preserve dates and dataset identity",
+            "searched": attempted,
+            "coverage": (
+                "Drug labels are distinct from approval records; no label match does not establish no FDA approval"
+                if source_id == "fda_labels"
+                else "Drugs@FDA application records may include historical products; no match does not establish no approval"
+            ),
         }
     raise SourceError("Unsupported structured source")
 
@@ -335,6 +366,35 @@ async def web(operation: str, args: dict, config: SourceSettings, transport: Tra
                 {"X-Subscription-Token": key},
             )
             return {"records": payload.get("web", {}).get("results", [])[: limit(args)]}
+        if driver == "tavily":
+            payload = await POOL.search(
+                config, transport,
+                {
+                    "query": query,
+                    "search_depth": "basic",
+                    "max_results": limit(args),
+                    "include_answer": False,
+                    "include_raw_content": False,
+                    "include_images": False,
+                    "include_published_date": True,
+                },
+            )
+            if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+                raise SourceError("Tavily search returned no results array", "unavailable")
+            return {
+                "records": [
+                    {
+                        "url": row.get("url"),
+                        "title": row.get("title"),
+                        "snippet": str(row.get("content") or "")[:2000],
+                        "published_date": row.get("published_date"),
+                        "score": row.get("score"),
+                    }
+                    for row in payload["results"][: limit(args)]
+                    if isinstance(row, dict) and row.get("url")
+                ],
+                "coverage": "Tavily search snippets; linked pages have not been fetched",
+            }
         if driver != "duckduckgo":
             raise SourceError("Unknown web search driver")
         text, _ = await transport.request("GET", config.base_url, params={"q": query})
@@ -356,6 +416,12 @@ async def web(operation: str, args: dict, config: SourceSettings, transport: Tra
     if not url:
         raise SourceError("A known document URL is required")
     text, _ = await transport.request("GET", url, public_url=True)
+    try:
+        title = " ".join(html.fromstring(text).xpath("//title/text()"))[:200].casefold()
+    except (etree.ParserError, ValueError):
+        title = ""
+    if any(marker in title for marker in ("checking your browser", "recaptcha", "verify you are human", "just a moment")):
+        raise SourceError("Document returned an access challenge instead of article text", "unavailable")
     body = extract(text, include_comments=False, include_tables=True) or ""
     if not body:
         raise SourceError("No extractable document body", "unavailable")
@@ -375,11 +441,14 @@ async def web(operation: str, args: dict, config: SourceSettings, transport: Tra
 
 
 async def run_process(arguments: list[str], timeout: int) -> tuple[int, bytes]:
+    env = {**os.environ, "PYTHONUTF8": "1"}
+    if proxy := os.environ.get("FACTORY_SOURCE_PROXY"):
+        env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
     process = subprocess.Popen(
         arguments,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={**os.environ, "PYTHONUTF8": "1"},
+        env=env,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
     try:

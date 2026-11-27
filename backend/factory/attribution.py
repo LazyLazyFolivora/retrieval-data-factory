@@ -134,7 +134,7 @@ async def compose_attributed(
         )
         if (await gateway.count(contract_messages(EvidenceSelection, selection_messages)))[
             0
-        ] <= gateway.config.work_tokens:
+        ] <= gateway.config.input_capacity:
             break
         options = options[: len(options) // 2]
     if not options:
@@ -204,7 +204,7 @@ async def compose_attributed(
         )
         if (await gateway.count(contract_messages(AttributedQuestion, generation_messages)))[
             0
-        ] <= gateway.config.work_tokens:
+        ] <= gateway.config.input_capacity:
             break
         if not contexts:
             raise ModelFailure("Selected excerpts and output schema exceed attribution working budget")
