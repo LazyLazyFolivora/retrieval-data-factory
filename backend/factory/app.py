@@ -14,7 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from .contracts import Action, Budget, ExportRequest, ImportedProduction, ProductionRequest, RunRequest, ScopeImport, uid
+from .contracts import Action, Budget, ExportRequest, ImportedProduction, ProductionRequest, RunRequest, ScopeImport, uid, utcnow
 from .exporter import export_dataset
 from .production import Production
 from .settings import Settings, load_settings, save_settings
@@ -27,6 +27,10 @@ from .worker import WorkerPool
 
 class ResumeRequest(BaseModel):
     budget: Budget | None = None
+
+
+class ResumeInterruptedRequest(BaseModel):
+    production_id: str | None = None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -335,8 +339,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "Run is not active")
         return find_run(run_id)
 
-    @app.post("/api/runs/{run_id}/resume")
-    async def resume(run_id: str, value: ResumeRequest | None = None):
+    def resume_run(run_id: str, value: ResumeRequest | None = None) -> dict[str, Any]:
         run = find_run(run_id)
         if run["status"] not in {"paused", "failed", "budget_exhausted", "completed_with_gaps"}:
             raise HTTPException(409, "Run cannot be resumed from this state")
@@ -349,9 +352,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request = request.model_copy(update={"budget": value.budget})
         with store().connect() as db:
             updated = db.execute(
-                "UPDATE runs SET status='queued',pause_requested=0,lease_owner=NULL,lease_until=NULL,error=NULL,cursor=%s,phase=%s,request=%s WHERE id=%s AND status=%s",
-                (canonical(cursor), run["phase"], request.model_dump_json(), run_id, run["status"]),
+                "UPDATE runs SET status='queued',pause_requested=0,lease_owner=NULL,lease_until=NULL,error=NULL,cursor=%s,phase=%s,request=%s,updated=%s WHERE id=%s AND status=%s",
+                (canonical(cursor), run["phase"], request.model_dump_json(), utcnow(), run_id, run["status"]),
             ).rowcount
+            if updated:
+                db.execute("UPDATE production_jobs SET result=NULL WHERE run_id=%s", (run_id,))
+                db.execute(
+                    "UPDATE productions SET status='running',updated=%s WHERE status='waiting_topics' "
+                    "AND id IN (SELECT production_id FROM production_jobs WHERE run_id=%s)",
+                    (utcnow(), run_id),
+                )
         if not updated:
             raise HTTPException(409, "Run state changed; refresh before resuming")
         store().event(
@@ -363,6 +373,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
         return find_run(run_id)
+
+    @app.post("/api/runs/resume-interrupted")
+    async def resume_interrupted(value: ResumeInterruptedRequest | None = None):
+        production_id = value.production_id if value else None
+        with store().connect() as db:
+            if production_id:
+                production = db.execute("SELECT status FROM productions WHERE id=%s", (production_id,)).fetchone()
+                if not production:
+                    raise HTTPException(404, "Production not found")
+                if production["status"] in {"paused", "completed"}:
+                    raise HTTPException(409, "Resume the paused production first; completed productions cannot be restarted")
+                rows = db.execute(
+                    "SELECT r.id FROM runs r JOIN production_jobs j ON j.run_id=r.id "
+                    "WHERE j.production_id=%s AND r.status IN ('failed','budget_exhausted') ORDER BY r.created",
+                    (production_id,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT r.id FROM runs r LEFT JOIN production_jobs j ON j.run_id=r.id "
+                    "LEFT JOIN productions p ON p.id=j.production_id "
+                    "WHERE r.status IN ('failed','budget_exhausted') AND r.phase!='source_check' "
+                    "AND (p.id IS NULL OR p.status NOT IN ('paused','completed')) ORDER BY r.created"
+                ).fetchall()
+        resumed = []
+        for row in rows:
+            try:
+                resume_run(row["id"])
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+            else:
+                resumed.append(row["id"])
+        return {"resumed": len(resumed), "run_ids": resumed}
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume(run_id: str, value: ResumeRequest | None = None):
+        return resume_run(run_id, value)
 
     @app.get("/api/runs/{run_id}/events")
     async def events(run_id: str, after: int = Query(default=0, ge=0)):
