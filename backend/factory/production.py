@@ -4,6 +4,7 @@ import json
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from .contracts import (
@@ -27,6 +28,14 @@ from .training_handoff import task_variant_key
 ACTIVE = {"queued", "running", "pausing", "paused"}
 PLANNER_BUDGET = Budget()
 DISCOVERY_SOURCES = ("primekg", "ctd", "hgnc", "ncbi_gene", "fda_labels", "fda_approvals", "pubmed", "web")
+
+
+@lru_cache(maxsize=8192)
+def _qualified_task_key(root: Path, payload_ref: str) -> str | None:
+    sample = json.loads((root / "evidence" / "blobs" / payload_ref[:2] / (payload_ref + ".json")).read_text(encoding="utf-8"))
+    if sample.get("training_qualification", {}).get("planner_reference_supervision", False):
+        return task_variant_key(sample)
+    return None
 
 
 def scope_fingerprint(scope: str) -> str:
@@ -222,6 +231,24 @@ class Production:
         ).fetchone()["held"]
         return {**{k: int(v) for k, v in usage.items()}, "reserved_tokens": int(held), "budget_day": day}
 
+    def _trainable_keys(self, db, key: str) -> set[str]:
+        keys = {row["key"] for row in db.execute(
+            "SELECT DISTINCT t.key FROM production_jobs j "
+            "CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(j.result::jsonb->'trainable_task_keys','[]'::jsonb)) AS t(key) "
+            "WHERE j.production_id=%s AND j.kind='research'", (key,),
+        )}
+        active_samples = db.execute(
+            "SELECT s.payload_ref FROM samples s JOIN production_jobs j ON j.run_id=s.run_id "
+            "JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='research' "
+            "AND r.status=ANY(%s) AND s.collection IN ('core','incidental')",
+            (key, list(ACTIVE)),
+        ).fetchall()
+        for row in active_samples:
+            task_key = _qualified_task_key(self.store.root, row["payload_ref"])
+            if task_key:
+                keys.add(task_key)
+        return keys
+
     def detail(self, key: str) -> dict:
         with self.store.connect() as db:
             row = db.execute("SELECT * FROM productions WHERE id=%s", (key,)).fetchone()
@@ -243,12 +270,15 @@ class Production:
                   FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s""",
                 (list(ACTIVE), list(ACTIVE), key),
             ).fetchone()
-            counts["trainable"] = db.execute(
-                "SELECT count(DISTINCT t.key) AS n FROM production_jobs j "
-                "CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(j.result::jsonb->'trainable_task_keys','[]'::jsonb)) AS t(key) "
-                "WHERE j.production_id=%s",
-                (key,),
-            ).fetchone()["n"]
+            counts["trainable"] = len(self._trainable_keys(db, key))
+            live_samples = db.execute(
+                "SELECT collection,count(*) AS n FROM samples s JOIN production_jobs j ON j.run_id=s.run_id "
+                "WHERE j.production_id=%s AND j.kind='research' GROUP BY collection", (key,),
+            ).fetchall()
+            by_collection = {item["collection"]: item["n"] for item in live_samples}
+            for collection in ("core", "incidental", "auxiliary"):
+                counts[collection] = by_collection.get(collection, 0)
+            counts["usable"] = counts["core"] + counts["incidental"]
             pending = db.execute(
                 "SELECT count(*) AS n FROM production_scopes s WHERE production_id=%s AND NOT EXISTS(SELECT 1 FROM production_jobs j WHERE j.scope_id=s.id)",
                 (key,),
@@ -263,7 +293,9 @@ class Production:
                 (key, (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()),
             ).fetchone()["n"]
             counts["last_hour_usable"] = db.execute(
-                "SELECT count(*) AS n FROM production_jobs j CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(j.result::jsonb->'usable_created',j.result::jsonb->'integrative_created','[]'::jsonb)) AS t(created) WHERE j.production_id=%s AND t.created>=%s",
+                "SELECT count(*) AS n FROM samples s JOIN production_jobs j ON j.run_id=s.run_id "
+                "WHERE j.production_id=%s AND j.kind='research' AND s.collection IN ('core','incidental') "
+                "AND s.created>=%s",
                 (key, (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()),
             ).fetchone()["n"]
         return {
@@ -421,12 +453,7 @@ class Production:
                 total = db.execute(
                     "SELECT count(*) AS n FROM production_jobs WHERE production_id=%s AND kind='research'", (key,)
                 ).fetchone()["n"]
-                produced = db.execute(
-                    "SELECT count(DISTINCT t.key) AS n FROM production_jobs j "
-                    "CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(j.result::jsonb->'trainable_task_keys','[]'::jsonb)) AS t(key) "
-                    "WHERE j.production_id=%s AND j.kind='research'",
-                    (key,),
-                ).fetchone()["n"]
+                produced = len(self._trainable_keys(db, key))
                 if config.target_total and produced >= config.target_total:
                     if not active:
                         db.execute("UPDATE productions SET status='completed',updated=%s WHERE id=%s", (utcnow(), key))
