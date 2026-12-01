@@ -42,12 +42,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with httpx.AsyncClient(
             trust_env=False,
             headers={"User-Agent": "RetrievalDataFactory/0.1"},
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
         ) as client, httpx.AsyncClient(
             trust_env=False,
             proxy=initial.source_proxy or None,
             headers={"User-Agent": "RetrievalDataFactory/0.1"},
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
         ) as source_client:
             pool = WorkerPool(initial, store, client, source_client=source_client)
             worker = pool.workers[0]

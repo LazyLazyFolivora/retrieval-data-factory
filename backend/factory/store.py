@@ -53,7 +53,7 @@ class Store:
         self.pool = ConnectionPool(
             conninfo,
             min_size=1,
-            max_size=8,
+            max_size=32,
             timeout=15,
             kwargs={"row_factory": dict_row, "connect_timeout": 10},
             open=True,

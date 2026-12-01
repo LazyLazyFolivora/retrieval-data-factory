@@ -19,7 +19,7 @@ class ModelSettings(BaseModel):
     output_tokens: int = Field(default=8192, ge=256)
     safety_tokens: int = Field(default=4096, ge=256)
     timeout: int = Field(default=180, ge=5, le=900)
-    max_concurrent_requests: int = Field(default=2, ge=1, le=16)
+    max_concurrent_requests: int = Field(default=2, ge=1, le=32)
     tokenize_url: str = ""
     extra_body: dict[str, Any] = Field(default_factory=lambda: {"chat_template_kwargs": {"enable_thinking": False}})
 
@@ -80,7 +80,7 @@ class Settings(BaseModel):
         default_factory=lambda: {k: v.model_copy(deep=True) for k, v in DEFAULT_SOURCES.items()}
     )
     embedded_worker: bool = True
-    worker_concurrency: int = Field(default=3, ge=1, le=16)
+    worker_concurrency: int = Field(default=3, ge=1, le=32)
     allowed_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"])
 
     @property

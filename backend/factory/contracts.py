@@ -66,7 +66,7 @@ class ProductionRequest(Contract):
     discovery_source_ids: list[str] = Field(default_factory=list)
     topic_source: Literal["imported", "agent"] = "imported"
     composition_mode: Literal["direct", "dependency_first"] = "direct"
-    concurrency: int = Field(default=2, ge=1, le=8)
+    concurrency: int = Field(default=2, ge=1, le=32)
     scope_batch_size: int = Field(default=4, ge=1, le=8)
     target_per_scope: int = Field(default=10, ge=1, le=100)
     target_total: int | None = Field(default=None, ge=1, le=1000000)
