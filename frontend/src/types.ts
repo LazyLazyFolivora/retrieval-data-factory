@@ -25,6 +25,8 @@ export interface Production {
   scopes?:{id:string;research_scope:string;field:string;rationale:string;seed_refs?:string[];origin?:string;created:string;run_id:string|null}[]
   jobs:{strategy_id?:string;run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{usable:number;trainable:number;integrative:number;core:number;incidental:number;auxiliary:number}|null}[]
 }
+export interface ProductionJob { run_id:string; kind:string; research_scope:string; status:string; phase:string; error:string|null; created:string; updated:string; queue_position:number|null; last_step_phase:string|null; last_step_capability:string|null; last_step_source:string|null; last_step_at:string|null; last_call_kind:string|null; last_call_status:string|null; last_call_at:string|null; result:{trainable:number}|null }
+export interface ProductionJobPage { total:number; page:number; page_size:number; jobs:ProductionJob[] }
 export interface RunRequest {
   research_scope: string
   target_count: number

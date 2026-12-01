@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ArrowRight, Download, FileUp, Pause, Play, Plus, RotateCcw } from 'lucide-vue-next'
 import { api, date, downloadUrl, number, post, runErrorMessage, statusNames, topicSkillUrl } from '../api'
-import type { Production, ProductionRequest, Source } from '../types'
+import type { Production, ProductionJobPage, ProductionRequest, Source } from '../types'
 import StatusBadge from '../components/StatusBadge.vue'
 
 type Topic = { research_scope:string; field:string; rationale:string; strategy_id?:string|null; seed_refs?:string[] }
 const productions=ref<Production[]>([]), sources=ref<Source[]>([]), selected=ref('')
 const error=ref(''), topicError=ref(''), busy=ref(false), showCreate=ref(false), fileName=ref(''), topicText=ref('')
 const recoveryMessage=ref('')
+const jobFilter=ref('all'),jobPage=ref(1),jobResults=ref<ProductionJobPage|null>(null),activeJobs=ref<ProductionJobPage|null>(null)
 const current=computed(()=>productions.value.find(p=>p.id===selected.value)??productions.value[0])
 const form=reactive<ProductionRequest>({
   domain:'Biomedical research across diseases, therapeutics, molecular biology and public health',
@@ -33,7 +34,19 @@ function parseTopics(text:string):Topic[]{
 }
 const topicCount=computed(()=>{try{return parseTopics(topicText.value).length}catch{return 0}})
 const progress=computed(()=>current.value?.config.target_total?Math.min(100,Math.round(current.value.counts.trainable/current.value.config.target_total*100)):0)
-async function load(){try{const data=await api<Production[]>('/productions');if(!disposed){productions.value=data;if(!selected.value&&data[0])selected.value=data[0].id}}catch(e){if(!disposed)error.value=String(e)}}
+async function loadJobs(){
+  const id=current.value?.id
+  if(!id)return
+  const filter=jobFilter.value,page=jobPage.value
+  const [active,listed]=await Promise.all([
+    api<ProductionJobPage>(`/productions/${id}/jobs?status=active&page_size=100`),
+    api<ProductionJobPage>(`/productions/${id}/jobs?status=${filter}&page=${page}&page_size=20`),
+  ])
+  if(!disposed&&current.value?.id===id&&jobFilter.value===filter&&jobPage.value===page){activeJobs.value=active;jobResults.value=listed}
+}
+async function load(){try{const data=await api<Production[]>('/productions');if(!disposed){productions.value=data;if(!selected.value&&data[0])selected.value=data[0].id;await loadJobs();error.value=''}}catch(e){if(!disposed)error.value=String(e)}}
+watch([selected,jobFilter,jobPage],()=>{if(!disposed)void loadJobs().catch(e=>{error.value=String(e)})})
+watch(jobFilter,()=>{jobPage.value=1})
 async function poll(){await load();if(!disposed)timer=setTimeout(poll,4000)}
 onMounted(async()=>{void poll();try{const data=await api<Source[]>('/sources');if(!disposed){sources.value=data;form.source_ids=data.filter(s=>s.enabled&&s.configured).map(s=>s.source_id)}}catch(e){if(!disposed)error.value=String(e)}})
 onUnmounted(()=>{disposed=true;clearTimeout(timer)})
@@ -72,6 +85,7 @@ async function recoverInterrupted(){
   }catch(e){error.value=String(e)}finally{busy.value=false}
 }
 const label=(status:string)=>status==='waiting_budget'?'恢复调度中':status==='waiting_topics'?'等待更多主题':statusNames[status]??status
+const elapsed=(value:string|null)=>value?Math.max(0,Math.floor((Date.now()-new Date(value).getTime())/60000))+' 分钟前':'尚无步骤'
 </script>
 
 <template>
@@ -92,10 +106,14 @@ const label=(status:string)=>status==='waiting_budget'?'恢复调度中':status=
     </section>
     <template v-if="current">
       <div class="production-toolbar"><label class="field-label">当前批次<select v-model="selected" aria-label="选择生产批次"><option v-for="item in productions" :key="item.id" :value="item.id">{{date(item.created)}} · {{item.config.target_total?number(item.config.target_total)+' 题':'持续生产'}}</option></select></label><span class="production-status"><i :class="current.status"/>{{label(current.status)}}</span></div>
-      <section class="panel production-progress"><div class="progress-head"><div><span class="eyebrow">可训练的参考轨迹</span><p class="progress-count">{{number(current.counts.trainable)}}<span v-if="current.config.target_total"> / {{number(current.config.target_total)}}</span></p></div><div class="progress-actions"><button v-if="['running','waiting_budget','waiting_topics'].includes(current.status)" class="button secondary" :disabled="busy" @click="control('pause')"><Pause :size="16"/>暂停</button><button v-else-if="current.status==='paused'" class="button secondary" :disabled="busy" @click="control('resume')"><Play :size="16"/>继续</button><button v-if="['running','waiting_budget','waiting_topics'].includes(current.status)" class="button secondary" :disabled="busy" @click="recoverInterrupted"><RotateCcw :size="16"/>恢复中断任务</button><button class="button primary" :disabled="busy||!current.counts.trainable" @click="control('export')"><Download :size="16"/>下载训练集</button></div></div><div v-if="current.config.target_total" class="progress-track" role="progressbar" :aria-valuenow="Math.min(current.counts.trainable,current.config.target_total)" :aria-valuemax="current.config.target_total" aria-label="训练题数进度"><span :style="{width:progress+'%'}"/></div><p class="progress-caption">{{current.status==='waiting_topics'?'主题已用完，可继续导入更多主题。':'任务结束后更新题数。训练导出只包含已验证的参考轨迹。'}}</p><p v-if="recoveryMessage" class="field-help" role="status">{{recoveryMessage}}</p><div class="production-stats"><div><span>正在研究</span><strong>{{current.counts.active_scopes}}</strong></div><div><span>待研究主题</span><strong>{{current.counts.pending_scopes}}</strong></div><div><span>已完成主题</span><strong>{{current.counts.finished_scopes}}</strong></div><div><span>近一小时产出</span><strong>{{current.counts.last_hour_usable}}</strong></div></div></section>
+      <section class="panel production-progress"><div class="progress-head"><div><span class="eyebrow">可训练的参考轨迹</span><p class="progress-count">{{number(current.counts.trainable)}}<span v-if="current.config.target_total"> / {{number(current.config.target_total)}}</span></p></div><div class="progress-actions"><button v-if="['running','waiting_budget','waiting_topics'].includes(current.status)" class="button secondary" :disabled="busy" @click="control('pause')"><Pause :size="16"/>暂停</button><button v-else-if="current.status==='paused'" class="button secondary" :disabled="busy" @click="control('resume')"><Play :size="16"/>继续</button><button v-if="['running','waiting_budget','waiting_topics'].includes(current.status)" class="button secondary" :disabled="busy" @click="recoverInterrupted"><RotateCcw :size="16"/>恢复中断任务</button><button class="button primary" :disabled="busy||!current.counts.trainable" @click="control('export')"><Download :size="16"/>下载训练集</button></div></div><div v-if="current.config.target_total" class="progress-track" role="progressbar" :aria-valuenow="Math.min(current.counts.trainable,current.config.target_total)" :aria-valuemax="current.config.target_total" aria-label="训练题数进度"><span :style="{width:progress+'%'}"/></div><p class="progress-caption">{{current.status==='waiting_topics'?'主题已用完，可继续导入更多主题。':'任务结束后更新题数。训练导出只包含已验证的参考轨迹。'}}</p><p v-if="recoveryMessage" class="field-help" role="status">{{recoveryMessage}}</p><div class="production-stats"><div><span>正在研究</span><strong>{{current.counts.active_scopes}}</strong></div><div><span>已生成核心题</span><strong>{{current.counts.core}}</strong></div><div><span>可训练轨迹</span><strong>{{current.counts.trainable}}</strong></div><div><span>待研究主题</span><strong>{{current.counts.pending_scopes}}</strong></div></div></section>
       <div v-if="current.error" class="error-panel" role="status">{{current.error}}</div>
       <section v-if="current.config.topic_source==='imported'&&current.status!=='completed'&&!showCreate" class="panel add-topics"><div><h2>补充主题</h2><p class="field-help">主题用完后可继续导入。系统自动去重。</p></div><label class="button secondary file-button"><Plus :size="16"/>导入文件<input type="file" accept=".jsonl,.json,.txt" @change="readFile"/></label><button v-if="topicCount" class="button primary" :disabled="busy" @click="addTopics">加入 {{topicCount}} 个主题</button></section>
-      <div class="section-heading lower"><h2>近期任务</h2><RouterLink to="/samples" class="text-link">查看样本 <ArrowRight :size="15"/></RouterLink></div><section class="panel table-wrap"><table><thead><tr><th>研究主题</th><th>状态</th><th>训练题</th><th>开始时间</th></tr></thead><tbody><tr v-for="job in current.jobs" :key="job.run_id"><td class="wide-cell"><RouterLink :to="'/runs/'+job.run_id" class="row-link">{{job.research_scope}}</RouterLink><small v-if="job.error">{{runErrorMessage(job.error)}}</small></td><td><StatusBadge :status="job.status"/></td><td>{{job.result?.trainable??'—'}}</td><td class="muted nowrap">{{date(job.created)}}</td></tr></tbody></table><div v-if="!current.jobs.length" class="empty-state small">研究任务正在准备中。</div></section>
+      <div class="section-heading lower"><h2>运行队列 <span class="count">{{activeJobs?.total??0}}</span></h2><span class="field-help">显示正在研究和等待中的任务；步骤时间用于发现停滞。</span></div>
+      <section class="panel table-wrap"><table><thead><tr><th>研究主题</th><th>队列状态</th><th>当前阶段</th><th>最近步骤及时间</th><th>最近活动</th></tr></thead><tbody><tr v-for="job in activeJobs?.jobs??[]" :key="job.run_id"><td class="wide-cell"><RouterLink :to="'/runs/'+job.run_id" class="row-link">{{job.research_scope}}</RouterLink></td><td><StatusBadge :status="job.status"/><small v-if="job.queue_position">队列第 {{job.queue_position}} 位</small></td><td>{{job.phase}}</td><td><span v-if="job.last_step_at">{{job.last_step_source||'内部'}} · {{job.last_step_capability}}<small>{{date(job.last_step_at)}} · {{elapsed(job.last_step_at)}}</small></span><span v-else>尚无步骤</span></td><td class="muted nowrap">{{elapsed(job.last_call_at||job.last_step_at||job.updated)}}</td></tr></tbody></table><div v-if="!activeJobs?.jobs.length" class="empty-state small">当前没有排队或运行中的任务。</div><p v-if="activeJobs&&activeJobs.total>activeJobs.jobs.length" class="queue-note">仅显示前 {{activeJobs.jobs.length}} 项；可在下方筛选查看全部。</p></section>
+      <div class="section-heading lower"><h2>任务记录 <span class="count">{{jobResults?.total??0}}</span></h2><label class="field-label job-filter">筛选<select v-model="jobFilter" aria-label="筛选任务状态"><option value="all">全部</option><option value="active">排队与研究中</option><option value="queued">排队中</option><option value="running">研究中</option><option value="failed">中断与预算耗尽</option><option value="finished">已结束</option><option value="paused">已暂停</option></select></label></div>
+      <section class="panel table-wrap"><table><thead><tr><th>研究主题</th><th>状态</th><th>阶段</th><th>训练题</th><th>最近活动</th></tr></thead><tbody><tr v-for="job in jobResults?.jobs??[]" :key="job.run_id"><td class="wide-cell"><RouterLink :to="'/runs/'+job.run_id" class="row-link">{{job.research_scope}}</RouterLink><small v-if="job.error">{{runErrorMessage(job.error)}}</small></td><td><StatusBadge :status="job.status"/></td><td>{{job.phase}}</td><td>{{job.result?.trainable??'—'}}</td><td class="muted nowrap">{{elapsed(job.last_call_at||job.last_step_at||job.updated)}}</td></tr></tbody></table><div v-if="!jobResults?.jobs.length" class="empty-state small">此筛选下没有任务。</div></section>
+      <nav v-if="jobResults&&jobResults.total>20" class="job-pagination" aria-label="任务分页"><button class="button secondary" :disabled="jobPage<=1" @click="jobPage--">上一页</button><span>第 {{jobPage}} / {{Math.ceil(jobResults.total/20)}} 页</span><button class="button secondary" :disabled="jobPage*20>=jobResults.total" @click="jobPage++">下一页</button></nav>
     </template>
   </div>
 </template>

@@ -253,6 +253,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, "Production not found") from exc
 
+    @app.get("/api/productions/{production_id}/jobs")
+    async def production_jobs(
+        production_id: str, status: str = "all",
+        page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100),
+    ):
+        try:
+            return production().job_page(production_id, status, page, page_size)
+        except KeyError as exc:
+            raise HTTPException(404, "Production not found") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.post("/api/productions/{production_id}/scopes")
     async def import_production_scopes(production_id: str, value: ScopeImport):
         try:

@@ -141,6 +141,46 @@ class Production:
                 )
             )
 
+    def job_page(self, key: str, status: str = "all", page: int = 1, page_size: int = 20) -> dict:
+        states = {
+            "active": ("queued", "running", "pausing"),
+            "queued": ("queued",), "running": ("running", "pausing"),
+            "failed": ("failed", "budget_exhausted"),
+            "finished": ("completed", "completed_with_gaps"),
+            "paused": ("paused",),
+        }
+        if status != "all" and status not in states:
+            raise ValueError("Unknown job status filter")
+        with self.store.connect() as db:
+            if not db.execute("SELECT 1 FROM productions WHERE id=%s", (key,)).fetchone():
+                raise KeyError(key)
+            where = "j.production_id=%s"
+            args: list = [key]
+            if status != "all":
+                where += " AND r.status=ANY(%s)"
+                args.append(list(states[status]))
+            total = db.execute(
+                "SELECT count(*) AS n FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE " + where,
+                args,
+            ).fetchone()["n"]
+            rows = db.execute(
+                "SELECT j.run_id,j.kind,j.result,r.research_scope,r.status,r.phase,r.error,r.created,r.updated,"
+                "s.phase AS last_step_phase,s.capability_id AS last_step_capability,"
+                "s.source_id AS last_step_source,s.created AS last_step_at,"
+                "c.kind AS last_call_kind,c.status AS last_call_status,COALESCE(c.finished,c.started) AS last_call_at,"
+                "CASE WHEN r.status='queued' THEN (SELECT count(*) FROM runs q WHERE q.status='queued' "
+                "AND (q.created,q.id)<=(r.created,r.id)) ELSE NULL END AS queue_position "
+                "FROM production_jobs j JOIN runs r ON r.id=j.run_id "
+                "LEFT JOIN LATERAL (SELECT phase,capability_id,source_id,created FROM steps "
+                "WHERE run_id=r.id ORDER BY sequence DESC LIMIT 1) s ON true "
+                "LEFT JOIN LATERAL (SELECT kind,status,started,finished FROM calls "
+                "WHERE run_id=r.id ORDER BY started DESC LIMIT 1) c ON true "
+                "WHERE " + where + " ORDER BY r.created DESC,r.id DESC LIMIT %s OFFSET %s",
+                (*args, page_size, (page - 1) * page_size),
+            ).fetchall()
+        return {"total": total, "page": page, "page_size": page_size,
+                "jobs": [{**row, "result": json.loads(row["result"]) if row["result"] else None} for row in rows]}
+
     def strategy_coverage(self, key: str) -> list[dict]:
         with self.store.connect() as db:
             return list(db.execute(

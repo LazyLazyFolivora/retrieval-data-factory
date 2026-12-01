@@ -70,6 +70,11 @@ input:not([type=checkbox]):not([type=file]),select,textarea{min-height:44px;bord
 .file-button{position:relative;overflow:hidden}
 .production-page .table-wrap{border-radius:16px}
 .production-page .row-link{font-weight:500}
+.production-page .table-wrap td small{display:block;color:#86868b;font-size:11px;margin-top:4px}
+.job-filter{display:flex;align-items:center;gap:10px}
+.job-filter select{min-width:175px}
+.job-pagination{display:flex;justify-content:center;align-items:center;gap:14px;margin:16px 0 26px;color:#6e6e73;font-size:13px}
+.queue-note{padding:10px 18px;color:#86868b;font-size:12px}
 .dataset-export-form{display:flex;align-items:end;gap:14px;margin-bottom:18px}
 .dataset-export-form .field-label{flex:1}
 .dataset-export-form select{margin-top:8px}
