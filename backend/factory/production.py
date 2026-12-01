@@ -232,7 +232,7 @@ class Production:
             counts = db.execute(
                 """SELECT COUNT(*) FILTER(WHERE kind='research') AS dispatched_scopes,
                   COUNT(*) FILTER(WHERE kind='research' AND r.status=ANY(%s)) AS active_scopes,
-                  COUNT(*) FILTER(WHERE kind='research' AND j.result IS NOT NULL) AS finished_scopes,
+                  COUNT(*) FILTER(WHERE kind='research' AND j.result IS NOT NULL AND NOT(r.status=ANY(%s))) AS finished_scopes,
                   COUNT(*) FILTER(WHERE kind='research' AND COALESCE((j.result::jsonb->>'usable')::int,(j.result::jsonb->>'core')::int,0)>0) AS productive_scopes,
                   COALESCE(SUM(COALESCE((j.result::jsonb->>'usable')::int,(j.result::jsonb->>'core')::int,0)),0) AS usable,
                   COALESCE(SUM((j.result::jsonb->>'trainable')::int),0) AS trainable,
@@ -241,7 +241,7 @@ class Production:
                   COALESCE(SUM((j.result::jsonb->>'incidental')::int),0) AS incidental,
                   COALESCE(SUM((j.result::jsonb->>'auxiliary')::int),0) AS auxiliary
                   FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s""",
-                (list(ACTIVE), key),
+                (list(ACTIVE), list(ACTIVE), key),
             ).fetchone()
             counts["trainable"] = db.execute(
                 "SELECT count(DISTINCT t.key) AS n FROM production_jobs j "
@@ -328,7 +328,10 @@ class Production:
 
     def _finalize(self, db, key: str) -> None:
         rows = db.execute(
-            "SELECT j.*,r.status,r.error FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.result IS NULL AND NOT(r.status=ANY(%s))",
+            "SELECT j.*,r.status,r.error,r.cursor FROM production_jobs j JOIN runs r ON r.id=j.run_id "
+            "WHERE j.production_id=%s AND NOT(r.status=ANY(%s)) AND "
+            "(j.result IS NULL OR COALESCE((j.result::jsonb->>'attempt')::int,-1) "
+            "<> COALESCE((r.cursor::jsonb->>'attempt')::int,0))",
             (key, list(ACTIVE)),
         ).fetchall()
         for row in rows:
@@ -350,6 +353,7 @@ class Production:
                 "incidental": sum(s["collection"] == "incidental" for s in samples),
                 "auxiliary": sum(s["collection"] == "auxiliary" for s in samples),
                 "status": row["status"],
+                "attempt": json.loads(row["cursor"]).get("attempt", 0),
                 "error": (row["error"] or "")[:1000],
             }
             db.execute("UPDATE production_jobs SET result=%s WHERE run_id=%s", (canonical(result), row["run_id"]))
@@ -431,12 +435,12 @@ class Production:
                     db.execute("UPDATE productions SET status='completed',updated=%s WHERE id=%s", (utcnow(), key))
                     continue
                 recent = db.execute(
-                    "SELECT j.result FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='research' AND j.result IS NOT NULL AND r.updated>=%s ORDER BY r.updated DESC LIMIT %s",
-                    (key, row["reset_at"], config.consecutive_empty_limit),
+                    "SELECT j.result FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='research' AND j.result IS NOT NULL AND NOT(r.status=ANY(%s)) AND r.updated>=%s ORDER BY r.updated DESC LIMIT %s",
+                    (key, list(ACTIVE), row["reset_at"], config.consecutive_empty_limit),
                 ).fetchall()
                 planners = db.execute(
-                    "SELECT j.result FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='planner' AND j.result IS NOT NULL AND r.updated>=%s ORDER BY r.updated DESC LIMIT 3",
-                    (key, row["reset_at"]),
+                    "SELECT j.result FROM production_jobs j JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='planner' AND j.result IS NOT NULL AND NOT(r.status=ANY(%s)) AND r.updated>=%s ORDER BY r.updated DESC LIMIT 3",
+                    (key, list(ACTIVE), row["reset_at"]),
                 ).fetchall()
                 empty_research = len(recent) >= config.consecutive_empty_limit and all(
                     not (json.loads(r["result"]).get("usable", json.loads(r["result"]).get("core", 0)))

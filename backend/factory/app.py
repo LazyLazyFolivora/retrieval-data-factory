@@ -368,7 +368,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (canonical(cursor), run["phase"], request.model_dump_json(), utcnow(), run_id, run["status"]),
             ).rowcount
             if updated:
-                db.execute("UPDATE production_jobs SET result=NULL WHERE run_id=%s", (run_id,))
                 db.execute(
                     "UPDATE productions SET status='running',updated=%s WHERE status='waiting_topics' "
                     "AND id IN (SELECT production_id FROM production_jobs WHERE run_id=%s)",
