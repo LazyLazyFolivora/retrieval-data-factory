@@ -543,7 +543,7 @@ class Store:
         task_key = task_variant_key(payload) if qualified else ""
         with self.connect() as db:
             cur = db.execute(
-                "INSERT INTO samples(id,run_id,group_id,collection,status,question,fingerprint,payload_ref,created,integrative,trainable_task_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO samples(id,run_id,group_id,collection,status,question,fingerprint,payload_ref,created,integrative,trainable_task_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (
                     sample_id,
                     run_id,
