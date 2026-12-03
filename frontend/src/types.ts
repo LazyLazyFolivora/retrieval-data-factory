@@ -25,6 +25,8 @@ export interface Production {
   scopes?:{id:string;research_scope:string;field:string;rationale:string;seed_refs?:string[];origin?:string;created:string;run_id:string|null}[]
   jobs:{strategy_id?:string;run_id:string;kind:string;research_scope:string;status:string;error:string|null;created:string;result:{usable:number;trainable:number;integrative:number;core:number;incidental:number;auxiliary:number}|null}[]
 }
+export type ProductionSummary = Pick<Production, 'id' | 'config' | 'status' | 'created' | 'updated' | 'error'>
+export interface ProductionExportSummary { id:string; created:string; trainable:number }
 export interface ProductionJob { run_id:string; kind:string; research_scope:string; status:string; phase:string; error:string|null; created:string; updated:string; queue_position:number|null; last_step_phase:string|null; last_step_capability:string|null; last_step_source:string|null; last_step_at:string|null; last_call_kind:string|null; last_call_status:string|null; last_call_at:string|null; result:{trainable:number}|null }
 export interface ProductionJobPage { total:number; page:number; page_size:number; jobs:ProductionJob[] }
 export interface RunRequest {
@@ -142,6 +144,7 @@ export interface SampleSummary {
   created: string
   translated: boolean
 }
+export interface SamplePage { total:number; page:number; page_size:number; counts:Record<string,number>; samples:SampleSummary[] }
 export interface Sample {
   training_qualification?: {planner_supervision:boolean; answer_supervision:boolean; status:string; issues:string[]}
   semantic_task?: {blueprint?: {objective:string; combination:string; public_starting_information:string; retrieval_unknowns?:{requirement_id:string;missing_information:string;evidence_role:string;evidence_steps:string[]}[]; unresolved_gaps?:string[]}}

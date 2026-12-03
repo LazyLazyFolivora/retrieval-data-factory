@@ -4,7 +4,6 @@ import json
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from pathlib import Path
 
 from .contracts import (
@@ -28,14 +27,6 @@ from .training_handoff import task_variant_key
 ACTIVE = {"queued", "running", "pausing", "paused"}
 PLANNER_BUDGET = Budget()
 DISCOVERY_SOURCES = ("primekg", "ctd", "hgnc", "ncbi_gene", "fda_labels", "fda_approvals", "pubmed", "web")
-
-
-@lru_cache(maxsize=8192)
-def _qualified_task_key(root: Path, payload_ref: str) -> str | None:
-    sample = json.loads((root / "evidence" / "blobs" / payload_ref[:2] / (payload_ref + ".json")).read_text(encoding="utf-8"))
-    if sample.get("training_qualification", {}).get("planner_reference_supervision", False):
-        return task_variant_key(sample)
-    return None
 
 
 def scope_fingerprint(scope: str) -> str:
@@ -141,6 +132,32 @@ class Production:
         with self.store.connect() as db:
             return list(db.execute("SELECT * FROM productions ORDER BY created DESC LIMIT 50"))
 
+    def export_summaries(self) -> list[dict]:
+        """Small export-picker payload with exact deduplicated trainable task counts."""
+        with self.store.connect() as db:
+            return list(db.execute("""
+                WITH recent AS (
+                  SELECT id,created FROM productions ORDER BY created DESC LIMIT 50
+                ), keys AS (
+                  SELECT j.production_id,t.key
+                  FROM production_jobs j JOIN recent p ON p.id=j.production_id
+                  CROSS JOIN LATERAL jsonb_array_elements_text(
+                    COALESCE(j.result::jsonb->'trainable_task_keys','[]'::jsonb)) AS t(key)
+                  WHERE j.kind='research'
+                  UNION ALL
+                  SELECT j.production_id,s.trainable_task_key
+                  FROM samples s JOIN production_jobs j ON j.run_id=s.run_id
+                  JOIN runs r ON r.id=s.run_id
+                  JOIN recent p ON p.id=j.production_id
+                  WHERE j.kind='research' AND s.collection IN ('core','incidental')
+                    AND r.status IN ('queued','running','pausing','paused')
+                    AND s.trainable_task_key IS NOT NULL AND s.trainable_task_key!=''
+                )
+                SELECT p.id,p.created,COUNT(DISTINCT k.key) AS trainable
+                FROM recent p LEFT JOIN keys k ON k.production_id=p.id
+                GROUP BY p.id,p.created ORDER BY p.created DESC
+            """))
+
     def jobs(self, key: str, limit: int = 100) -> list[dict]:
         with self.store.connect() as db:
             return list(
@@ -238,15 +255,14 @@ class Production:
             "WHERE j.production_id=%s AND j.kind='research'", (key,),
         )}
         active_samples = db.execute(
-            "SELECT s.payload_ref FROM samples s JOIN production_jobs j ON j.run_id=s.run_id "
+            "SELECT s.trainable_task_key FROM samples s JOIN production_jobs j ON j.run_id=s.run_id "
             "JOIN runs r ON r.id=j.run_id WHERE j.production_id=%s AND j.kind='research' "
-            "AND r.status=ANY(%s) AND s.collection IN ('core','incidental')",
+            "AND r.status=ANY(%s) AND s.collection IN ('core','incidental') "
+            "AND s.trainable_task_key IS NOT NULL AND s.trainable_task_key!=''",
             (key, list(ACTIVE)),
         ).fetchall()
         for row in active_samples:
-            task_key = _qualified_task_key(self.store.root, row["payload_ref"])
-            if task_key:
-                keys.add(task_key)
+            keys.add(row["trainable_task_key"])
         return keys
 
     def detail(self, key: str) -> dict:

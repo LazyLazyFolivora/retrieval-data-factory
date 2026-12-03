@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { ArrowLeft, ArrowUpRight, BookOpen, Check, Circle, Pause, Play, RefreshCw } from 'lucide-vue-next'
 import { api, capabilityName, collectionNames, date, duration, number, phaseNames, post, runErrorMessage } from '../api'
 import { useNotifications } from '../store'
-import type { Context, Event, Run, SampleSummary, Step } from '../types'
+import type { Context, Event, Run, SamplePage, SampleSummary, Step } from '../types'
 import JsonBlock from '../components/JsonBlock.vue'
 import ModalDrawer from '../components/ModalDrawer.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -12,7 +12,7 @@ const route=useRoute(), notice=useNotifications(), id=String(route.params.id)
 const run=ref<Run>(), events=ref<Event[]>([]), steps=ref<Step[]>([]), samples=ref<SampleSummary[]>([]), contexts=ref<Context[]>([])
 const tab=ref('process'), busy=ref(false), error=ref(''), selectedContext=ref<Context>(), selectedStep=ref<Step>()
 let timer:ReturnType<typeof setInterval>, cursor=0, inflight=false
-async function load() { if(inflight) return; inflight=true; try { const [r,e,s,q,c]=await Promise.all([api<Run>('/runs/'+id),api<{events:Event[];cursor:number}>(`/runs/${id}/events?after=${cursor}`),api<Step[]>('/runs/'+id+'/steps'),api<SampleSummary[]>('/samples?run_id='+id),api<Context[]>('/runs/'+id+'/contexts')]); run.value=r; events.value.push(...e.events); cursor=e.cursor; steps.value=s; samples.value=q; contexts.value=c; error.value='' } catch(e) {error.value=String(e)} finally {inflight=false} }
+async function load() { if(inflight) return; inflight=true; try { const [r,e,s,q,c]=await Promise.all([api<Run>('/runs/'+id),api<{events:Event[];cursor:number}>(`/runs/${id}/events?after=${cursor}`),api<Step[]>('/runs/'+id+'/steps'),api<SamplePage>('/samples?run_id='+id+'&page_size=5'),api<Context[]>('/runs/'+id+'/contexts')]); run.value=r; events.value.push(...e.events); cursor=e.cursor; steps.value=s; samples.value=q.samples; contexts.value=c; error.value='' } catch(e) {error.value=String(e)} finally {inflight=false} }
 onMounted(()=>{void load();timer=setInterval(()=>{if(!document.hidden)void load()},2500)})
 onUnmounted(()=>clearInterval(timer))
 const active=computed(()=>run.value && ['running','queued','pausing'].includes(run.value.status))

@@ -103,6 +103,10 @@ class Store:
               fingerprint TEXT NOT NULL UNIQUE,payload_ref TEXT NOT NULL,
               translation_ref TEXT,created TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS samples_run ON samples(run_id,collection);
+            ALTER TABLE samples ADD COLUMN IF NOT EXISTS integrative BOOLEAN;
+            ALTER TABLE samples ADD COLUMN IF NOT EXISTS trainable_task_key TEXT;
+            CREATE INDEX IF NOT EXISTS samples_page ON samples(created DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS samples_filter_page ON samples(collection,integrative,created DESC,id DESC);
             CREATE TABLE IF NOT EXISTS exports(
               id TEXT PRIMARY KEY,status TEXT NOT NULL,payload TEXT NOT NULL,created TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS productions(
@@ -125,6 +129,15 @@ class Store:
             CREATE TABLE IF NOT EXISTS request_pacing(host TEXT PRIMARY KEY,next_at DOUBLE PRECISION NOT NULL);
             INSERT INTO schema_version VALUES(2) ON CONFLICT DO NOTHING;
             """)
+            missing = db.execute("SELECT id,payload_ref FROM samples WHERE integrative IS NULL OR trainable_task_key IS NULL").fetchall()
+            if missing:
+                from .synthesis import is_integrative
+                from .training_handoff import task_variant_key
+                for row in missing:
+                    payload = self.get(row["payload_ref"])
+                    qualified = payload.get("training_qualification", {}).get("planner_reference_supervision", False)
+                    db.execute("UPDATE samples SET integrative=%s,trainable_task_key=%s WHERE id=%s",
+                               (is_integrative(payload), task_variant_key(payload) if qualified else "", row["id"]))
 
     @contextmanager
     def connect(self) -> Iterator[Connection]:
@@ -525,9 +538,12 @@ class Store:
         sample_id = payload.setdefault("sample_id", uid("sample_"))
         key = self.put(payload)
         fingerprint = payload["fingerprint"]
+        from .training_handoff import task_variant_key
+        qualified = payload.get("training_qualification", {}).get("planner_reference_supervision", False)
+        task_key = task_variant_key(payload) if qualified else ""
         with self.connect() as db:
             cur = db.execute(
-                "INSERT INTO samples(id,run_id,group_id,collection,status,question,fingerprint,payload_ref,created) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO samples(id,run_id,group_id,collection,status,question,fingerprint,payload_ref,created,integrative,trainable_task_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 (
                     sample_id,
                     run_id,
@@ -538,6 +554,8 @@ class Store:
                     fingerprint,
                     key,
                     utcnow(),
+                    bool(payload.get("validation", {}).get("integration", {}).get("eligible")),
+                    task_key,
                 ),
             )
         return sample_id if cur.rowcount else None
@@ -552,6 +570,47 @@ class Store:
             args.append(collection)
         with self.connect() as db:
             return [dict(row) for row in db.execute(query + " ORDER BY created DESC", args)]
+
+    def sample_page(self, run_id: str | None, collection: str | None, integrative: bool,
+                    query: str, page: int, page_size: int) -> dict[str, Any]:
+        where = ["collection!='diagnostic'"]
+        args: list[Any] = []
+        if run_id:
+            where.append("run_id=%s")
+            args.append(run_id)
+        if integrative:
+            where.append("integrative IS TRUE")
+        if query:
+            where.append("question ILIKE %s")
+            args.append("%" + query + "%")
+        base = " WHERE " + " AND ".join(where)
+        with self.connect() as db:
+            counts = db.execute("SELECT collection,count(*) AS n FROM samples" + base + " GROUP BY collection", args).fetchall()
+            filtered = base + (" AND collection=%s" if collection else "")
+            params = [*args, *([collection] if collection else [])]
+            rows = db.execute(
+                "SELECT id,run_id,group_id,collection,status,question,created,translation_ref,integrative "
+                "FROM samples" + filtered + " ORDER BY created DESC,id DESC LIMIT %s OFFSET %s",
+                (*params, page_size, (page - 1) * page_size),
+            ).fetchall()
+        by_collection = {row["collection"]: row["n"] for row in counts}
+        return {"total": by_collection.get(collection, 0) if collection else sum(by_collection.values()),
+                "counts": by_collection, "page": page, "page_size": page_size,
+                "samples": [{**{key: value for key, value in row.items() if key != "translation_ref"},
+                             "translated": bool(row["translation_ref"])} for row in rows]}
+
+    def sample_counts_by_run(self) -> dict[str, dict[str, int]]:
+        with self.connect() as db:
+            rows = db.execute("SELECT run_id,collection,integrative,count(*) AS n FROM samples "
+                              "WHERE collection!='diagnostic' GROUP BY run_id,collection,integrative").fetchall()
+        result: dict[str, dict[str, int]] = {}
+        for row in rows:
+            counts = result.setdefault(row["run_id"], {"core": 0, "integrative_core": 0})
+            if row["collection"] == "core":
+                counts["core"] += row["n"]
+                if row["integrative"]:
+                    counts["integrative_core"] += row["n"]
+        return result
 
     def sample(self, sample_id: str) -> dict[str, Any]:
         with self.connect() as db:

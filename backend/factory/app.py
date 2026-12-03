@@ -203,7 +203,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/productions")
     async def productions():
         service = production()
-        return [service.detail(row["id"]) for row in service.rows()]
+        rows = await asyncio.to_thread(service.rows)
+        return [{**row, "config": json.loads(row["config"])} for row in rows]
+
+    @app.get("/api/productions/export-summaries")
+    async def production_export_summaries():
+        return await asyncio.to_thread(production().export_summaries)
 
     @app.post("/api/productions", status_code=201)
     async def create_production(value: ProductionRequest):
@@ -249,7 +254,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/productions/{production_id}")
     async def production_detail(production_id: str):
         try:
-            return production().detail(production_id)
+            return await asyncio.to_thread(production().detail, production_id)
         except KeyError as exc:
             raise HTTPException(404, "Production not found") from exc
 
@@ -451,14 +456,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return result
 
     @app.get("/api/samples")
-    async def samples(run_id: str | None = None, collection: str | None = None):
-        values = [r for r in store().samples(run_id, collection) if r["collection"] != "diagnostic"]
-        return [
-            {k: v for k, v in row.items() if k not in {"payload_ref", "translation_ref"}}
-            | {"translated": bool(row["translation_ref"])}
-            | {"integrative": is_integrative(store().get(row["payload_ref"]))}
-            for row in values
-        ]
+    async def samples(run_id: str | None = None, collection: str | None = None,
+                      integrative: bool = False, query: str = "",
+                      page: int = Query(default=1, ge=1), page_size: int = Query(default=30, ge=1, le=100)):
+        return await asyncio.to_thread(store().sample_page, run_id, collection, integrative, query, page, page_size)
+
+    @app.get("/api/samples/counts")
+    async def sample_counts():
+        return await asyncio.to_thread(store().sample_counts_by_run)
 
     @app.get("/api/samples/{sample_id}")
     async def sample_detail(sample_id: str):

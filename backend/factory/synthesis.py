@@ -329,4 +329,7 @@ def is_integrative(payload: dict) -> bool:
 
 
 def count_integrative(store, rows: list[dict]) -> int:
-    return sum(row["collection"] == "core" and is_integrative(store.get(row["payload_ref"])) for row in rows)
+    return sum(row["collection"] == "core" and (
+        bool(row["integrative"]) if row.get("integrative") is not None
+        else is_integrative(store.get(row["payload_ref"]))
+    ) for row in rows)

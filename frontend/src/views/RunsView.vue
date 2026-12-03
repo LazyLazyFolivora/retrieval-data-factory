@@ -2,19 +2,19 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ArrowRight, Plus, RotateCcw, Search, Workflow } from 'lucide-vue-next'
 import { api, collectionNames, date, number, post } from '../api'
-import type { Run, SampleSummary } from '../types'
+import type { Run, SamplePage, SampleSummary } from '../types'
 import StatusBadge from '../components/StatusBadge.vue'
-const runs = ref<Run[]>([]), samples = ref<SampleSummary[]>([]), loading = ref(true), error = ref(''), query = ref('')
+const runs = ref<Run[]>([]), samples = ref<SampleSummary[]>([]), sampleCounts = ref<Record<string,{core:number;integrative_core:number}>>({}), loading = ref(true), error = ref(''), query = ref('')
 const recovering = ref(false), recoveryMessage = ref('')
 let timer: ReturnType<typeof setInterval>
-async function load() { try { [runs.value, samples.value] = await Promise.all([api<Run[]>('/runs'), api<SampleSummary[]>('/samples')]); error.value = '' } catch (e) { error.value = String(e) } finally { loading.value = false } }
+async function load() { try { const [listed, page, counts] = await Promise.all([api<Run[]>('/runs'), api<SamplePage>('/samples?page_size=3'), api<Record<string,{core:number;integrative_core:number}>>('/samples/counts')]); runs.value=listed; samples.value=page.samples; sampleCounts.value=counts; error.value = '' } catch (e) { error.value = String(e) } finally { loading.value = false } }
 onMounted(() => { void load(); timer = setInterval(() => { if (!document.hidden) void load() }, 4000) })
 onUnmounted(() => clearInterval(timer))
 const filtered = computed(() => runs.value.filter(r => r.research_scope.toLowerCase().includes(query.value.toLowerCase())))
 const active = computed(() => runs.value.filter(r => ['running','pausing','queued'].includes(r.status)).length)
-const core = computed(() => samples.value.filter(s => s.collection === 'core').length)
+const core = computed(() => Object.values(sampleCounts.value).reduce((n, counts) => n + counts.core, 0))
 const tokens = computed(() => runs.value.reduce((n, r) => n + (r.stats.total_tokens ?? 0), 0))
-const count = (run: Run) => samples.value.filter(s => s.run_id === run.id && s.collection === 'core' && (run.request.research_mode!=='integrative'||s.integrative)).length
+const count = (run: Run) => run.request.research_mode==='integrative' ? (sampleCounts.value[run.id]?.integrative_core??0) : (sampleCounts.value[run.id]?.core??0)
 async function recoverInterrupted() {
   recovering.value = true; recoveryMessage.value = ''; error.value = ''
   try {

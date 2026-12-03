@@ -2,15 +2,15 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ArrowRight, Download, FileUp, Pause, Play, Plus, RotateCcw } from 'lucide-vue-next'
 import { api, date, downloadUrl, number, post, runErrorMessage, statusNames, topicSkillUrl } from '../api'
-import type { Production, ProductionJobPage, ProductionRequest, Source } from '../types'
+import type { Production, ProductionJobPage, ProductionRequest, ProductionSummary, Source } from '../types'
 import StatusBadge from '../components/StatusBadge.vue'
 
 type Topic = { research_scope:string; field:string; rationale:string; strategy_id?:string|null; seed_refs?:string[] }
-const productions=ref<Production[]>([]), sources=ref<Source[]>([]), selected=ref('')
+const productions=ref<ProductionSummary[]>([]), detail=ref<Production|null>(null), sources=ref<Source[]>([]), selected=ref('')
 const error=ref(''), topicError=ref(''), busy=ref(false), showCreate=ref(false), fileName=ref(''), topicText=ref('')
 const recoveryMessage=ref('')
 const jobFilter=ref('all'),jobPage=ref(1),jobResults=ref<ProductionJobPage|null>(null),activeJobs=ref<ProductionJobPage|null>(null)
-const current=computed(()=>productions.value.find(p=>p.id===selected.value)??productions.value[0])
+const current=computed(()=>detail.value?.id===selected.value?detail.value:null)
 const form=reactive<ProductionRequest>({
   domain:'Biomedical research across diseases, therapeutics, molecular biology and public health',
   source_ids:[],topic_source:'imported',composition_mode:'direct',concurrency:2,scope_batch_size:4,
@@ -44,8 +44,9 @@ async function loadJobs(){
   ])
   if(!disposed&&current.value?.id===id&&jobFilter.value===filter&&jobPage.value===page){activeJobs.value=active;jobResults.value=listed}
 }
-async function load(){try{const data=await api<Production[]>('/productions');if(!disposed){productions.value=data;if(!selected.value&&data[0])selected.value=data[0].id;await loadJobs();error.value=''}}catch(e){if(!disposed)error.value=String(e)}}
-watch([selected,jobFilter,jobPage],()=>{if(!disposed)void loadJobs().catch(e=>{error.value=String(e)})})
+async function load(){try{const data=await api<ProductionSummary[]>('/productions');if(!disposed){productions.value=data;if(!selected.value&&data[0])selected.value=data[0].id;if(selected.value){const value=await api<Production>('/productions/'+selected.value);if(!disposed&&selected.value===value.id)detail.value=value}await loadJobs();error.value=''}}catch(e){if(!disposed)error.value=String(e)}}
+watch(selected,(id,previous)=>{if(previous&&id!==previous){detail.value=null;if(!disposed)void load().catch(e=>{error.value=String(e)})}})
+watch([jobFilter,jobPage],()=>{if(!disposed)void loadJobs().catch(e=>{error.value=String(e)})})
 watch(jobFilter,()=>{jobPage.value=1})
 async function poll(){await load();if(!disposed)timer=setTimeout(poll,4000)}
 onMounted(async()=>{void poll();try{const data=await api<Source[]>('/sources');if(!disposed){sources.value=data;form.source_ids=data.filter(s=>s.enabled&&s.configured).map(s=>s.source_id)}}catch(e){if(!disposed)error.value=String(e)}})
