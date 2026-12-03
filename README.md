@@ -179,7 +179,7 @@ sudo systemctl reload nginx
 
 `research_scope` 是**研究方向**，无需预写问题和答案。`strategy_id` 可为 `relation_discovery`、`bridge_investigation`、`comparative_investigation`、`evidence_applicability` 或 `null`；不确定来源能力时用 `null`。`seed_refs` 只放已核实的文献或记录编号，没有就留空。单次最多导入 500 条，系统按方向文本去重。
 
-页面的「下载 Skill」会提供生成主题文件的说明。仓库附有可直接导入的主题池：[第 1 部分](data/topic-pools/biomedical-1000-part-01.jsonl)、[第 2 部分](data/topic-pools/biomedical-1000-part-02.jsonl)，各 500 条；另有一份侧重图谱、CTD、基因记录、FDA 标签及跨来源调查的[新增 100 条主题](data/topic-pools/biomedical-source-diverse-100.jsonl)。它们是供 Agent 后续调查的起点，不代表已验证的研究结论。
+页面的「下载 Skill」会提供生成主题文件的说明。仓库附有可直接导入的主题池：[第 1 部分](data/topic-pools/biomedical-1000-part-01.jsonl)、[第 2 部分](data/topic-pools/biomedical-1000-part-02.jsonl)，各 500 条；另有侧重图谱、CTD、基因记录、FDA 标签及跨来源调查的[100 条主题](data/topic-pools/biomedical-source-diverse-100.jsonl)和[新增 500 条主题](data/topic-pools/biomedical-source-diverse-500.jsonl)。500 条由 250 组实体或场景各拓展为两个不同的研究角度。它们是供 Agent 后续调查的起点，不代表已验证的研究结论。
 
 ### 创建批次
 
